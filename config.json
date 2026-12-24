@@ -1,0 +1,90 @@
+{
+    "schema_version":  "1.0",
+    "vendor_profile":  "asus_acpi_v1",
+    "hardware":  {
+                     "igpu_instance_id":  "PCI\\VEN_8086\u0026DEV_9A60\u0026SUBSYS_13EC1043\u0026REV_01\\3\u002611583659\u00260\u002610",
+                     "dgpu_instance_id":  "PCI\\VEN_10DE\u0026DEV_25A0\u0026SUBSYS_13EC1043\u0026REV_A1\\4\u0026F03C69C\u00260\u00260008",
+                     "igpu_friendly_name":  "Intel(R) UHD Graphics",
+                     "dgpu_friendly_name":  "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+                     "igpu_match_keywords":  [
+                                                 "Intel",
+                                                 "UHD",
+                                                 "Iris",
+                                                 "AMD Radeon(TM) Graphics",
+                                                 "Radeon 680M",
+                                                 "Radeon 780M"
+                                             ],
+                     "dgpu_match_keywords":  [
+                                                 "NVIDIA",
+                                                 "GeForce",
+                                                 "RTX",
+                                                 "GTX",
+                                                 "Radeon RX"
+                                             ]
+                 },
+    "power":  {
+                  "plugged_in_plan_guid":  "6fecc5ae-f350-48a5-b669-b472cb895ccf",
+                  "plugged_in_plan_keywords":  [
+                                                   "Turbo",
+                                                   "High performance",
+                                                   "Ultimate Performance"
+                                               ],
+                  "plugged_in_fallback_guid":  "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
+                  "battery_plan_guid":  "64a64f24-65b9-4b56-befd-5ec1eaced9b3",
+                  "battery_plan_keywords":  [
+                                                "Power saver",
+                                                "Silent"
+                                            ],
+                  "battery_fallback_guid":  "a1841308-3541-4fab-bc81-f71556f20b4a",
+                  "plugged_in_turbo_mode":  2,
+                  "battery_turbo_mode":  0
+              },
+    "display":  {
+                    "display_device_name":  "",
+                    "plugged_in_refresh_hz":  144,
+                    "battery_refresh_hz":  60,
+                    "plugged_in_brightness":  80,
+                    "battery_brightness":  30,
+                    "restore_previous_brightness":  true,
+                    "restore_previous_refresh_rate":  false
+                },
+    "gpu":  {
+                "enabled":  true,
+                "method":  "acpi",
+                "require_igpu_healthy":  true,
+                "set_windows_graphics_preference":  true,
+                "override_existing_high_perf_entries":  false,
+                "graphics_preference_apps":  [
+
+                                             ],
+                "acpi_method_namespace":  "root\\wmi",
+                "acpi_class_name":  "AsusAtkWmi_WMNB",
+                "device_id_eco_mode":  "0x00090020",
+                "acpi_eco_enabled_value":  1,
+                "acpi_eco_disabled_value":  0,
+                "reset_wait_ms":  1500
+            },
+    "rgb":  {
+                "enabled":  false,
+                "plugged_in_brightness":  2,
+                "battery_brightness":  0,
+                "plugged_in_mode":  "restore",
+                "vendor_options":  {
+                                       "acpi_method_namespace":  "root\\wmi",
+                                       "acpi_class_name":  "AsusAtkWmi_WMNB",
+                                       "device_id_kbd_brightness":  "0x00050021",
+                                       "helper_cli_path":  "",
+                                       "helper_cli_on_args":  "",
+                                       "helper_cli_off_args":  ""
+                                   }
+            },
+    "logging":  {
+                    "enabled":  true,
+                    "log_dir":  "logs",
+                    "csv_file":  "switch_history.csv",
+                    "text_log_file":  "switch.log",
+                    "state_file":  "state.json",
+                    "sample_battery_mw":  true,
+                    "sample_delay_ms":  2000
+                }
+}

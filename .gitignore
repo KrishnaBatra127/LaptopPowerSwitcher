@@ -1,0 +1,13 @@
+# Runtime logs and benchmark output (keep folder structure via .gitkeep)
+logs/*.csv
+logs/*.log
+logs/state.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.tmp
+*.bak
