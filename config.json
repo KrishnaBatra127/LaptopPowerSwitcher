@@ -1,6 +1,39 @@
 {
-    "schema_version":  "1.0",
+    "schema_version":  "1.1",
     "vendor_profile":  "asus_acpi_v1",
+    "activePreset":  "CoolGaming",
+    "presets":  {
+                    "Battery":  {
+                                    "description":  "Power saving: 60Hz, low brightness, Turbo Boost disabled (0), max CPU 99%, dGPU toggle off.",
+                                    "plan_guid":  "64a64f24-65b9-4b56-befd-5ec1eaced9b3",
+                                    "perf_boost_mode":  0,
+                                    "proc_throttle_max":  99,
+                                    "refresh_hz":  60,
+                                    "brightness":  30,
+                                    "gpu_enabled":  false,
+                                    "rgb_brightness":  0
+                                },
+                    "CoolGaming":  {
+                                       "description":  "Balanced AC gaming (Recommended): 144Hz, Efficient Aggressive boost (4) to reduce 95C+ spikes, max CPU 100%, dGPU toggle off.",
+                                       "plan_guid":  "6fecc5ae-f350-48a5-b669-b472cb895ccf",
+                                       "perf_boost_mode":  4,
+                                       "proc_throttle_max":  100,
+                                       "refresh_hz":  144,
+                                       "brightness":  80,
+                                       "gpu_enabled":  false,
+                                       "rgb_brightness":  2
+                                   },
+                    "MaxPerformance":  {
+                                           "description":  "Full AC performance: 144Hz, Aggressive boost (2), max CPU 100%, dGPU toggle off.",
+                                           "plan_guid":  "6fecc5ae-f350-48a5-b669-b472cb895ccf",
+                                           "perf_boost_mode":  2,
+                                           "proc_throttle_max":  100,
+                                           "refresh_hz":  144,
+                                           "brightness":  80,
+                                           "gpu_enabled":  false,
+                                           "rgb_brightness":  2
+                                       }
+                },
     "hardware":  {
                      "igpu_instance_id":  "PCI\\VEN_8086\u0026DEV_9A60\u0026SUBSYS_13EC1043\u0026REV_01\\3\u002611583659\u00260\u002610",
                      "dgpu_instance_id":  "PCI\\VEN_10DE\u0026DEV_25A0\u0026SUBSYS_13EC1043\u0026REV_A1\\4\u0026F03C69C\u00260\u00260008",
@@ -38,7 +71,8 @@
                   "battery_fallback_guid":  "a1841308-3541-4fab-bc81-f71556f20b4a",
                   "plugged_in_turbo_mode":  4,
                   "battery_turbo_mode":  0,
-                  "plugged_in_max_processor_state":  100
+                  "plugged_in_max_processor_state":  100,
+                  "battery_max_processor_state":  99
               },
     "display":  {
                     "display_device_name":  "",

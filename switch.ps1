@@ -14,12 +14,19 @@
 .PARAMETER Mode
     Target mode: Auto (detects AC/DC), PluggedIn, or Battery.
 
+.PARAMETER Preset
+    Optional named preset (Battery, CoolGaming, MaxPerformance). Updates
+    activePreset in config.json (unless -DryRun) and applies it immediately.
+
 .PARAMETER DryRun
     Previews every planned action without modifying hardware states, registry
     values, power plans, state files, or benchmark logs.
 
 .PARAMETER ConfigPath
     Optional path to config.json. Defaults to config.json next to this script.
+
+.EXAMPLE
+    .\switch.ps1 -Preset CoolGaming
 
 .EXAMPLE
     .\switch.ps1 -Mode Battery -DryRun
@@ -33,6 +40,10 @@ param(
     [Parameter()]
     [ValidateSet('Auto', 'PluggedIn', 'Battery')]
     [string]$Mode = 'Auto',
+
+    [Parameter()]
+    [ValidateSet('', 'Battery', 'CoolGaming', 'MaxPerformance')]
+    [string]$Preset = '',
 
     [Parameter()]
     [switch]$DryRun,
@@ -122,7 +133,7 @@ function Read-JsonState {
 function Write-JsonState {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][hashtable]$State
+        [Parameter(Mandatory = $true)][object]$State
     )
 
     $parent = Split-Path -Parent $Path
@@ -133,6 +144,103 @@ function Write-JsonState {
     $json = $State | ConvertTo-Json -Depth 10
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($Path, $json, $utf8NoBom)
+}
+
+function Apply-PresetOverlay {
+    <#
+    .SYNOPSIS
+        Returns an effective config copy with the selected preset applied.
+        Keeps top-level gpu.enabled as the master safety gate.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][object]$BaseConfig,
+        [Parameter(Mandatory = $true)][string]$EffectiveMode,
+        [Parameter()][string]$RequestedPreset = ''
+    )
+
+    $presetName = ''
+    $presetObj = $null
+
+    $hasPresets = ($null -ne $BaseConfig.PSObject.Properties['presets'] -and $null -ne $BaseConfig.presets)
+    $configuredActive = ''
+    if ($null -ne $BaseConfig.PSObject.Properties['activePreset'] -and -not [string]::IsNullOrWhiteSpace([string]$BaseConfig.activePreset)) {
+        $configuredActive = ([string]$BaseConfig.activePreset).Trim()
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($RequestedPreset)) {
+        $presetName = $RequestedPreset.Trim()
+    }
+    elseif ($EffectiveMode -eq 'Battery') {
+        $presetName = 'Battery'
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($configuredActive) -and $configuredActive -ne 'Battery') {
+        $presetName = $configuredActive
+    }
+    else {
+        $presetName = 'CoolGaming'
+    }
+
+    if ($hasPresets -and $null -ne $BaseConfig.presets.PSObject.Properties[$presetName]) {
+        $presetObj = $BaseConfig.presets.$presetName
+    }
+
+    # Deep-clone via JSON so we never mutate the persisted config object unexpectedly
+    $effective = ($BaseConfig | ConvertTo-Json -Depth 12) | ConvertFrom-Json
+
+    if ($null -ne $presetObj) {
+        if ($EffectiveMode -eq 'Battery') {
+            if ($presetObj.PSObject.Properties['plan_guid'] -and -not [string]::IsNullOrWhiteSpace([string]$presetObj.plan_guid)) {
+                $effective.power.battery_plan_guid = [string]$presetObj.plan_guid
+            }
+            if ($presetObj.PSObject.Properties['perf_boost_mode'] -and $null -ne $presetObj.perf_boost_mode) {
+                $effective.power.battery_turbo_mode = [int]$presetObj.perf_boost_mode
+            }
+            if ($presetObj.PSObject.Properties['proc_throttle_max'] -and $null -ne $presetObj.proc_throttle_max) {
+                $effective.power | Add-Member -NotePropertyName 'battery_max_processor_state' -NotePropertyValue ([int]$presetObj.proc_throttle_max) -Force
+            }
+            if ($presetObj.PSObject.Properties['refresh_hz'] -and $null -ne $presetObj.refresh_hz) {
+                $effective.display.battery_refresh_hz = [int]$presetObj.refresh_hz
+            }
+            if ($presetObj.PSObject.Properties['brightness'] -and $null -ne $presetObj.brightness) {
+                $effective.display.battery_brightness = [int]$presetObj.brightness
+            }
+            if ($presetObj.PSObject.Properties['rgb_brightness'] -and $null -ne $presetObj.rgb_brightness) {
+                $effective.rgb.battery_brightness = [int]$presetObj.rgb_brightness
+            }
+        }
+        else {
+            if ($presetObj.PSObject.Properties['plan_guid'] -and -not [string]::IsNullOrWhiteSpace([string]$presetObj.plan_guid)) {
+                $effective.power.plugged_in_plan_guid = [string]$presetObj.plan_guid
+            }
+            if ($presetObj.PSObject.Properties['perf_boost_mode'] -and $null -ne $presetObj.perf_boost_mode) {
+                $effective.power.plugged_in_turbo_mode = [int]$presetObj.perf_boost_mode
+            }
+            if ($presetObj.PSObject.Properties['proc_throttle_max'] -and $null -ne $presetObj.proc_throttle_max) {
+                $effective.power | Add-Member -NotePropertyName 'plugged_in_max_processor_state' -NotePropertyValue ([int]$presetObj.proc_throttle_max) -Force
+            }
+            if ($presetObj.PSObject.Properties['refresh_hz'] -and $null -ne $presetObj.refresh_hz) {
+                $effective.display.plugged_in_refresh_hz = [int]$presetObj.refresh_hz
+            }
+            if ($presetObj.PSObject.Properties['brightness'] -and $null -ne $presetObj.brightness) {
+                $effective.display.plugged_in_brightness = [int]$presetObj.brightness
+            }
+            if ($presetObj.PSObject.Properties['rgb_brightness'] -and $null -ne $presetObj.rgb_brightness) {
+                $effective.rgb.plugged_in_brightness = [int]$presetObj.rgb_brightness
+            }
+        }
+
+        # Master safety gate: GPU switching stays OFF unless top-level gpu.enabled is true AND preset opts in.
+        if ($presetObj.PSObject.Properties['gpu_enabled'] -and $null -ne $presetObj.gpu_enabled) {
+            $effective.gpu.enabled = ([bool]$BaseConfig.gpu.enabled -and [bool]$presetObj.gpu_enabled)
+        }
+    }
+
+    return [PSCustomObject]@{
+        PresetName      = $presetName
+        PresetFound     = ($null -ne $presetObj)
+        EffectiveConfig = $effective
+    }
 }
 
 function Get-PowerTelemetry {
@@ -334,11 +442,26 @@ if (-not $DryRun) {
 }
 
 try {
-    # --- Detect Effective Mode ---
+    # --- Detect Effective Mode & Preset ---
     $initialTelemetry = Get-PowerTelemetry
     $effectiveMode = $Mode
+    $triggerLabel = $Mode
 
-    if ($Mode -eq 'Auto') {
+    if (-not [string]::IsNullOrWhiteSpace($Preset)) {
+        $effectiveMode = if ($Preset -eq 'Battery') { 'Battery' } else { 'PluggedIn' }
+        $triggerLabel = "Preset:$Preset"
+
+        if (-not $DryRun) {
+            if ($null -ne $config.PSObject.Properties['activePreset']) {
+                $config.activePreset = $Preset
+            }
+            else {
+                $config | Add-Member -NotePropertyName 'activePreset' -NotePropertyValue $Preset -Force
+            }
+            Write-JsonState -Path $ConfigPath -State $config
+        }
+    }
+    elseif ($Mode -eq 'Auto') {
         if ($null -eq $initialTelemetry.PowerOnline) {
             Write-Warning 'Could not detect AC/battery state automatically. Defaulting to PluggedIn for safety.'
             $effectiveMode = 'PluggedIn'
@@ -351,20 +474,32 @@ try {
         }
     }
 
+    $presetResolution = Apply-PresetOverlay -BaseConfig $config -EffectiveMode $effectiveMode -RequestedPreset $Preset
+    $effectiveConfig = $presetResolution.EffectiveConfig
+    $activePresetName = $presetResolution.PresetName
+
     $bannerSuffix = if ($DryRun) { ' [DRY-RUN]' } else { '' }
     Write-Host ''
-    Write-Host "=== laptop-power-switcher: $effectiveMode Mode$bannerSuffix ===" -ForegroundColor White
-    Write-Host ("  Profile : {0} | Trigger: {1} | AC Online: {2}" -f $config.vendor_profile, $Mode, $initialTelemetry.PowerOnline) -ForegroundColor DarkGray
+    Write-Host "=== laptop-power-switcher: $effectiveMode Mode (Preset: $activePresetName)$bannerSuffix ===" -ForegroundColor White
+    Write-Host ("  Profile : {0} | Trigger: {1} | AC Online: {2}" -f $effectiveConfig.vendor_profile, $triggerLabel, $initialTelemetry.PowerOnline) -ForegroundColor DarkGray
+    if (-not [string]::IsNullOrWhiteSpace($Preset)) {
+        if ($DryRun) {
+            Write-Host "  [DRY-RUN] Would update activePreset in config.json to '$Preset'." -ForegroundColor Cyan
+        }
+        else {
+            Write-Host "  Updated activePreset in config.json to '$Preset'." -ForegroundColor Green
+        }
+    }
 
     # --- Load Previous Saved State ---
     $state = Read-JsonState -Path $statePath
 
     # --- Run Modules in Fault-Isolated Order ---
-    # Power -> GPU (safe iGPU check before dGPU off) -> Display -> RGB
+    # Power -> GPU (gated off by default for stability) -> Display -> RGB
     $results = @{}
 
     try {
-        $results['power'] = Set-PowerProfile -Mode $effectiveMode -Config $config -State $state -DryRun:$DryRun
+        $results['power'] = Set-PowerProfile -Mode $effectiveMode -Config $effectiveConfig -State $state -DryRun:$DryRun
     }
     catch {
         $results['power'] = [PSCustomObject]@{ Module = 'power'; Status = 'Failed'; Message = $_.Exception.Message; Actions = @() }
@@ -372,7 +507,7 @@ try {
     Show-ModuleResult -Result $results['power']
 
     try {
-        $results['gpu'] = Set-GpuProfile -Mode $effectiveMode -Config $config -State $state -DryRun:$DryRun
+        $results['gpu'] = Set-GpuProfile -Mode $effectiveMode -Config $effectiveConfig -State $state -DryRun:$DryRun
     }
     catch {
         $results['gpu'] = [PSCustomObject]@{ Module = 'gpu'; Status = 'Failed'; Message = $_.Exception.Message; Actions = @() }
@@ -380,7 +515,7 @@ try {
     Show-ModuleResult -Result $results['gpu']
 
     try {
-        $results['display'] = Set-DisplayProfile -Mode $effectiveMode -Config $config -State $state -DryRun:$DryRun
+        $results['display'] = Set-DisplayProfile -Mode $effectiveMode -Config $effectiveConfig -State $state -DryRun:$DryRun
     }
     catch {
         $results['display'] = [PSCustomObject]@{ Module = 'display'; Status = 'Failed'; Message = $_.Exception.Message; Actions = @() }
@@ -388,7 +523,7 @@ try {
     Show-ModuleResult -Result $results['display']
 
     try {
-        $results['rgb'] = Set-RgbProfile -Mode $effectiveMode -Config $config -State $state -DryRun:$DryRun
+        $results['rgb'] = Set-RgbProfile -Mode $effectiveMode -Config $effectiveConfig -State $state -DryRun:$DryRun
     }
     catch {
         $results['rgb'] = [PSCustomObject]@{ Module = 'rgb'; Status = 'Failed'; Message = $_.Exception.Message; Actions = @() }
@@ -398,6 +533,7 @@ try {
     # --- Persist State & Benchmark Logs (real runs only) ---
     if (-not $DryRun) {
         $state['last_mode'] = $effectiveMode
+        $state['last_preset'] = $activePresetName
         $state['last_switch_time'] = (Get-Date).ToString('o')
         try {
             Write-JsonState -Path $statePath -State $state
@@ -406,10 +542,10 @@ try {
             Write-Warning "Could not save state file '$statePath': $($_.Exception.Message)"
         }
 
-        if ($config.logging.enabled) {
+        if ($effectiveConfig.logging.enabled) {
             $postTelemetry = $initialTelemetry
-            if ($config.logging.sample_battery_mw) {
-                $delayMs = [Math]::Max(0, [int]$config.logging.sample_delay_ms)
+            if ($effectiveConfig.logging.sample_battery_mw) {
+                $delayMs = [Math]::Max(0, [int]$effectiveConfig.logging.sample_delay_ms)
                 if ($delayMs -gt 0) {
                     Start-Sleep -Milliseconds $delayMs
                 }
@@ -428,7 +564,7 @@ try {
             $csvEntry = [PSCustomObject]@{
                 Timestamp             = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
                 Mode                  = $effectiveMode
-                TriggerMode           = $Mode
+                TriggerMode           = $triggerLabel
                 DryRun                = $false
                 PowerOnline           = $postTelemetry.PowerOnline
                 DischargeRate_mW      = $postTelemetry.DischargeRateMw
@@ -445,7 +581,7 @@ try {
             try {
                 Write-CsvBenchmarkLog -Path $csvLogPath -Entry $csvEntry
                 Write-TextLog -Path $textLogPath -Message (
-                    "Mode=$effectiveMode Trigger=$Mode Power=$($results['power'].Status) GPU=$($results['gpu'].Status) Display=$($results['display'].Status) RGB=$($results['rgb'].Status) DischargeRate_mW=$($postTelemetry.DischargeRateMw) Battery=$($postTelemetry.BatteryPercent)%"
+                    "Mode=$effectiveMode Preset=$activePresetName Trigger=$triggerLabel Power=$($results['power'].Status) GPU=$($results['gpu'].Status) Display=$($results['display'].Status) RGB=$($results['rgb'].Status) DischargeRate_mW=$($postTelemetry.DischargeRateMw) Battery=$($postTelemetry.BatteryPercent)%"
                 )
                 if (-not [string]::IsNullOrWhiteSpace($notes)) {
                     Write-TextLog -Path $textLogPath -Message "Notes: $notes"

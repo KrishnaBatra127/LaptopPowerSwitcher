@@ -1,15 +1,18 @@
 <#
 .SYNOPSIS
-    One-click installer for laptop-power-switcher.
+    Automated first-time setup wizard for laptop-power-switcher.
 
 .DESCRIPTION
-    1. Auto-detects integrated GPU (iGPU) and dedicated GPU (dGPU) InstanceIds
-       and writes them into config.json.
-    2. Checks available Windows power plans and vendor ACPI/WMI support.
-    3. Registers a Windows Task Scheduler task triggered by Kernel-Power
-       Event ID 105 (AC charger plugged in / unplugged).
-    4. Creates a Desktop recovery shortcut to restore Plugged-In (Max Performance)
-       mode in a single double-click.
+    1. Verifies Administrator privileges (prints clear elevation instructions if needed).
+    2. Auto-detects Windows power plan GUIDs, display refresh rates, and iGPU/dGPU
+       names & InstanceIds (read-only; never toggles ACPI/WMI Eco Mode).
+    3. Generates config.json automatically if missing, or backs up an existing
+       config.json to config.json.bak before updating.
+    4. Prompts the user to pick a default preset (1=Battery, 2=CoolGaming, 3=MaxPerformance).
+    5. Registers or updates the LaptopPowerSwitcher Scheduled Task triggered on
+       Microsoft-Windows-Kernel-Power Event ID 105 (AC plug/unplug).
+    6. Creates an elevated Desktop recovery shortcut.
+    7. Validates config.json with ConvertFrom-Json and prints a summary.
 
     Compatible with Windows PowerShell 5.1 and PowerShell 7+.
 
@@ -19,15 +22,18 @@
 .PARAMETER ShortcutName
     File name of the Desktop recovery shortcut (without .lnk).
 
-.PARAMETER DryRun
-    Previews hardware detection, task registration, and shortcut creation
-    without modifying config.json, Task Scheduler, or the Desktop.
+.PARAMETER DefaultPreset
+    Optional preset to skip the interactive 1/2/3 menu (Battery, CoolGaming, MaxPerformance).
 
-.EXAMPLE
-    .\setup.ps1 -DryRun
+.PARAMETER DryRun
+    Previews hardware detection, preset config, task registration, and shortcut
+    creation without modifying files, Task Scheduler, or the Desktop.
 
 .EXAMPLE
     .\setup.ps1
+
+.EXAMPLE
+    .\setup.ps1 -DefaultPreset CoolGaming -DryRun
 #>
 
 [CmdletBinding()]
@@ -37,6 +43,10 @@ param(
 
     [Parameter()]
     [string]$ShortcutName = 'Restore Laptop Power (Plugged-In)',
+
+    [Parameter()]
+    [ValidateSet('', 'Battery', 'CoolGaming', 'MaxPerformance')]
+    [string]$DefaultPreset = '',
 
     [Parameter()]
     [switch]$DryRun
@@ -51,19 +61,17 @@ if ([string]::IsNullOrWhiteSpace($scriptRoot)) {
 }
 
 $configPath = Join-Path $scriptRoot 'config.json'
+$backupPath = Join-Path $scriptRoot 'config.json.bak'
 $switchScriptPath = Join-Path $scriptRoot 'switch.ps1'
 
-if (-not (Test-Path -Path $configPath)) {
-    Write-Error "config.json not found at '$configPath'."
-    exit 1
-}
 if (-not (Test-Path -Path $switchScriptPath)) {
     Write-Error "switch.ps1 not found at '$switchScriptPath'."
     exit 1
 }
 
-# Import helper modules for hardware & power plan detection
+# Import helper modules for read-only hardware, power plan, and display detection
 . (Join-Path $scriptRoot 'modules\power.ps1')
+. (Join-Path $scriptRoot 'modules\display.ps1')
 . (Join-Path $scriptRoot 'modules\gpu.ps1')
 
 function Test-SetupElevated {
@@ -81,122 +89,403 @@ function Write-Utf8NoBomFile {
     [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
 }
 
+function New-DefaultConfigObject {
+    return [ordered]@{
+        schema_version = '1.1'
+        vendor_profile = 'asus_acpi_v1'
+        activePreset   = 'CoolGaming'
+        presets        = [ordered]@{
+            Battery = [ordered]@{
+                description       = 'Power saving: 60Hz, low brightness, Turbo Boost disabled (0), max CPU 99%, dGPU toggle off.'
+                plan_guid         = ''
+                perf_boost_mode   = 0
+                proc_throttle_max = 99
+                refresh_hz        = 60
+                brightness        = 30
+                gpu_enabled       = $false
+                rgb_brightness    = 0
+            }
+            CoolGaming = [ordered]@{
+                description       = 'Balanced AC gaming (Recommended): 144Hz, Efficient Aggressive boost (4) to reduce 95C+ spikes, max CPU 100%, dGPU toggle off.'
+                plan_guid         = ''
+                perf_boost_mode   = 4
+                proc_throttle_max = 100
+                refresh_hz        = 144
+                brightness        = 80
+                gpu_enabled       = $false
+                rgb_brightness    = 2
+            }
+            MaxPerformance = [ordered]@{
+                description       = 'Full AC performance: 144Hz, Aggressive boost (2), max CPU 100%, dGPU toggle off.'
+                plan_guid         = ''
+                perf_boost_mode   = 2
+                proc_throttle_max = 100
+                refresh_hz        = 144
+                brightness        = 80
+                gpu_enabled       = $false
+                rgb_brightness    = 2
+            }
+        }
+        hardware       = [ordered]@{
+            igpu_instance_id    = ''
+            dgpu_instance_id    = ''
+            igpu_friendly_name  = ''
+            dgpu_friendly_name  = ''
+            igpu_match_keywords = @('Intel', 'UHD', 'Iris', 'AMD Radeon(TM) Graphics', 'Radeon 680M', 'Radeon 780M')
+            dgpu_match_keywords = @('NVIDIA', 'GeForce', 'RTX', 'GTX', 'Radeon RX')
+        }
+        power          = [ordered]@{
+            plugged_in_plan_guid           = ''
+            plugged_in_plan_keywords       = @('Turbo', 'High performance', 'Ultimate Performance')
+            plugged_in_fallback_guid       = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+            battery_plan_guid              = ''
+            battery_plan_keywords          = @('Power saver', 'Silent')
+            battery_fallback_guid          = 'a1841308-3541-4fab-bc81-f71556f20b4a'
+            plugged_in_turbo_mode          = 4
+            battery_turbo_mode             = 0
+            plugged_in_max_processor_state = 100
+            battery_max_processor_state    = 99
+        }
+        display        = [ordered]@{
+            display_device_name           = ''
+            plugged_in_refresh_hz         = 144
+            battery_refresh_hz            = 60
+            plugged_in_brightness         = 80
+            battery_brightness            = 30
+            restore_previous_brightness   = $true
+            restore_previous_refresh_rate = $false
+        }
+        gpu            = [ordered]@{
+            enabled                             = $false
+            method                              = 'acpi'
+            require_igpu_healthy                = $true
+            set_windows_graphics_preference     = $true
+            override_existing_high_perf_entries = $false
+            graphics_preference_apps            = @()
+            acpi_method_namespace               = 'root\wmi'
+            acpi_class_name                     = 'AsusAtkWmi_WMNB'
+            device_id_eco_mode                  = '0x00090020'
+            acpi_eco_enabled_value              = 1
+            acpi_eco_disabled_value             = 0
+            reset_wait_ms                       = 1500
+        }
+        rgb            = [ordered]@{
+            enabled               = $false
+            plugged_in_brightness = 2
+            battery_brightness    = 0
+            plugged_in_mode       = 'restore'
+            vendor_options        = [ordered]@{
+                acpi_method_namespace    = 'root\wmi'
+                acpi_class_name          = 'AsusAtkWmi_WMNB'
+                device_id_kbd_brightness = '0x00050021'
+                helper_cli_path          = ''
+                helper_cli_on_args       = ''
+                helper_cli_off_args      = ''
+            }
+        }
+        logging        = [ordered]@{
+            enabled           = $true
+            log_dir           = 'logs'
+            csv_file          = 'switch_history.csv'
+            text_log_file     = 'switch.log'
+            state_file        = 'state.json'
+            sample_battery_mw = $true
+            sample_delay_ms   = 2000
+        }
+    } | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+}
+
+function Set-ObjectProperty {
+    param(
+        [Parameter(Mandatory = $true)][object]$Object,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter()][object]$Value
+    )
+    if ($null -ne $Object.PSObject.Properties[$Name]) {
+        $Object.$Name = $Value
+    }
+    else {
+        $Object | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+    }
+}
+
+function Select-DefaultPresetMenu {
+    param([Parameter()][string]$Preselected = '')
+
+    if (-not [string]::IsNullOrWhiteSpace($Preselected)) {
+        return $Preselected.Trim()
+    }
+
+    Write-Host ''
+    Write-Host 'Select default AC preset:' -ForegroundColor White
+    Write-Host '  1 = Battery        (60Hz, Turbo Boost OFF, max CPU 99%)' -ForegroundColor Gray
+    Write-Host '  2 = CoolGaming     (Recommended: 144Hz, Efficient Aggressive boost 4, max CPU 100%)' -ForegroundColor Green
+    Write-Host '  3 = MaxPerformance (144Hz, Aggressive boost 2, max CPU 100%)' -ForegroundColor Gray
+
+    $choice = ''
+    try {
+        $choice = Read-Host 'Enter choice [1-3, default=2]'
+    }
+    catch {
+        $choice = '2'
+    }
+
+    switch ($choice.Trim()) {
+        '1' { return 'Battery' }
+        '3' { return 'MaxPerformance' }
+        ''  { return 'CoolGaming' }
+        '2' { return 'CoolGaming' }
+        default {
+            Write-Host "  Unrecognized choice '$choice'; defaulting to CoolGaming (Recommended)." -ForegroundColor Yellow
+            return 'CoolGaming'
+        }
+    }
+}
+
 Write-Host ''
 Write-Host '=== laptop-power-switcher Setup ===' -ForegroundColor White
 if ($DryRun) {
     Write-Host '  Mode: DRY-RUN (no files, tasks, or shortcuts will be changed)' -ForegroundColor Cyan
 }
 
+# --- Administrator Check ---
 if (-not $DryRun -and -not (Test-SetupElevated)) {
     Write-Host ''
-    Write-Host '  [ERROR] Please run setup.ps1 in an Administrator PowerShell window.' -ForegroundColor Red
-    Write-Host '          Task Scheduler registration with Highest privileges requires elevation.' -ForegroundColor Yellow
+    Write-Host '  [ERROR] setup.ps1 must be run as Administrator.' -ForegroundColor Red
+    Write-Host '          Registering the Event ID 105 Scheduled Task requires elevated privileges.' -ForegroundColor Yellow
+    Write-Host ''
+    Write-Host '  To re-run elevated, open Start -> type "PowerShell" -> right-click -> "Run as administrator",' -ForegroundColor White
+    Write-Host '  or run this command in your current PowerShell window:' -ForegroundColor White
+    Write-Host "    Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"'" -ForegroundColor Cyan
+    Write-Host ''
     exit 1
 }
 
-# --- Step 1: Load config.json ---
-$config = Get-Content -Path $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+# --- Step 1: Load existing config.json (or generate a fresh default) ---
+$configExisted = Test-Path -Path $configPath
+$backupCreated = $false
 
-# --- Step 2: Auto-detect iGPU and dGPU InstanceIds ---
+if ($configExisted) {
+    try {
+        $config = Get-Content -Path $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        Write-Host ''
+        Write-Host "Found existing config.json (will back up to config.json.bak before updating)." -ForegroundColor Gray
+    }
+    catch {
+        Write-Host "  [WARNING] Existing config.json is invalid JSON ($($_.Exception.Message)). Generating a fresh template." -ForegroundColor Yellow
+        $config = New-DefaultConfigObject
+    }
+}
+else {
+    Write-Host ''
+    Write-Host 'No config.json found; generating a fresh configuration automatically.' -ForegroundColor Green
+    $config = New-DefaultConfigObject
+}
+
+# Ensure presets structure exists while preserving user preferences in other sections
+$defaultTemplate = New-DefaultConfigObject
+Set-ObjectProperty -Object $config -Name 'schema_version' -Value '1.1'
+if ($null -eq $config.PSObject.Properties['presets'] -or $null -eq $config.presets) {
+    Set-ObjectProperty -Object $config -Name 'presets' -Value $defaultTemplate.presets
+}
+else {
+    foreach ($presetKey in @('Battery', 'CoolGaming', 'MaxPerformance')) {
+        if ($null -eq $config.presets.PSObject.Properties[$presetKey]) {
+            Set-ObjectProperty -Object $config.presets -Name $presetKey -Value $defaultTemplate.presets.$presetKey
+        }
+    }
+}
+if ($null -eq $config.PSObject.Properties['gpu'] -or $null -eq $config.gpu) {
+    Set-ObjectProperty -Object $config -Name 'gpu' -Value $defaultTemplate.gpu
+}
+# Keep stable v1.0.0 behavior: GPU ACPI/WMI Eco Mode toggle stays disabled by default
+Set-ObjectProperty -Object $config.gpu -Name 'enabled' -Value $false
+foreach ($presetKey in @('Battery', 'CoolGaming', 'MaxPerformance')) {
+    Set-ObjectProperty -Object $config.presets.$presetKey -Name 'gpu_enabled' -Value $false
+}
+
+# --- Step 2: Auto-detect Hardware (read-only; never toggles ACPI/WMI Eco Mode) ---
 Write-Host ''
-Write-Host '[1/4] Detecting display adapters (iGPU & dGPU)...' -ForegroundColor White
+Write-Host '[1/5] Detecting GPUs (read-only; ACPI/WMI Eco Mode is not toggled)...' -ForegroundColor White
 
-$configModified = $false
+$detectedIgpuName = '(not detected)'
+$detectedDgpuName = '(not detected)'
+
 try {
     $gpuScan = Find-GpuAdapters -Config $config
 
     if ($gpuScan.IntegratedGpu) {
         $igpu = $gpuScan.IntegratedGpu
-        Write-Host "  iGPU detected : $($igpu.FriendlyName)" -ForegroundColor Green
+        $detectedIgpuName = [string]$igpu.FriendlyName
+        Write-Host "  iGPU detected : $detectedIgpuName" -ForegroundColor Green
         Write-Host "  InstanceId    : $($igpu.InstanceId) (Status=$($igpu.Status))" -ForegroundColor Gray
-        $config.hardware.igpu_instance_id = [string]$igpu.InstanceId
-        $config.hardware.igpu_friendly_name = [string]$igpu.FriendlyName
-        $configModified = $true
+        Set-ObjectProperty -Object $config.hardware -Name 'igpu_instance_id' -Value ([string]$igpu.InstanceId)
+        Set-ObjectProperty -Object $config.hardware -Name 'igpu_friendly_name' -Value $detectedIgpuName
     }
     else {
-        Write-Host '  [WARNING] Could not auto-detect an integrated GPU. Check hardware.igpu_match_keywords in config.json.' -ForegroundColor Yellow
+        Write-Host '  [WARNING] Could not auto-detect an integrated GPU.' -ForegroundColor Yellow
+        if (-not [string]::IsNullOrWhiteSpace([string]$config.hardware.igpu_friendly_name)) {
+            $detectedIgpuName = "$($config.hardware.igpu_friendly_name) (kept existing)"
+        }
     }
 
     if ($gpuScan.DedicatedGpu) {
         $dgpu = $gpuScan.DedicatedGpu
-        Write-Host "  dGPU detected : $($dgpu.FriendlyName)" -ForegroundColor Green
+        $detectedDgpuName = [string]$dgpu.FriendlyName
+        Write-Host "  dGPU detected : $detectedDgpuName" -ForegroundColor Green
         Write-Host "  InstanceId    : $($dgpu.InstanceId) (Status=$($dgpu.Status))" -ForegroundColor Gray
-        $config.hardware.dgpu_instance_id = [string]$dgpu.InstanceId
-        $config.hardware.dgpu_friendly_name = [string]$dgpu.FriendlyName
-        $configModified = $true
+        Set-ObjectProperty -Object $config.hardware -Name 'dgpu_instance_id' -Value ([string]$dgpu.InstanceId)
+        Set-ObjectProperty -Object $config.hardware -Name 'dgpu_friendly_name' -Value $detectedDgpuName
     }
     else {
         Write-Host '  [WARNING] Could not auto-detect a dedicated GPU.' -ForegroundColor Yellow
-        Write-Host '            If Eco Mode is currently enabled, switch back to Standard Mode and re-run setup.ps1.' -ForegroundColor Yellow
+        if (-not [string]::IsNullOrWhiteSpace([string]$config.hardware.dgpu_friendly_name)) {
+            $detectedDgpuName = "$($config.hardware.dgpu_friendly_name) (kept existing)"
+        }
     }
 }
 catch {
-    Write-Host "  [WARNING] GPU enumeration failed: $($_.Exception.Message)" -ForegroundColor Yellow
+    Write-Host "  [WARNING] GPU enumeration skipped/failed: $($_.Exception.Message)" -ForegroundColor Yellow
+    if (-not [string]::IsNullOrWhiteSpace([string]$config.hardware.dgpu_friendly_name)) {
+        $detectedDgpuName = "$($config.hardware.dgpu_friendly_name) (existing)"
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$config.hardware.igpu_friendly_name)) {
+        $detectedIgpuName = "$($config.hardware.igpu_friendly_name) (existing)"
+    }
 }
 
-# --- Step 3: Check Power Plans & ACPI/WMI Support ---
+# --- Step 3: Auto-detect Display Refresh Rates ---
 Write-Host ''
-Write-Host '[2/4] Checking power plans and ACPI/WMI interface...' -ForegroundColor White
+Write-Host '[2/5] Detecting display refresh rates...' -ForegroundColor White
+
+$detectedAcHz = [int]$config.display.plugged_in_refresh_hz
+$detectedBatHz = [int]$config.display.battery_refresh_hz
+
+try {
+    $displayInfo = Get-CurrentDisplayRefreshRate -DeviceName ([string]$config.display.display_device_name)
+    $rates = @($displayInfo.SupportedRates | Sort-Object)
+    if ($rates.Count -gt 0) {
+        $detectedAcHz = [int]$rates[-1]
+        $sixtyOrHigher = @($rates | Where-Object { $_ -ge 60 })
+        $detectedBatHz = if ($sixtyOrHigher.Count -gt 0) { [int]$sixtyOrHigher[0] } else { [int]$rates[0] }
+
+        Write-Host "  Current mode  : $($displayInfo.Width)x$($displayInfo.Height) @ $($displayInfo.RefreshRateHz)Hz" -ForegroundColor Green
+        Write-Host "  Supported Hz  : $($rates -join ', ') Hz (AC=${detectedAcHz}Hz, Battery=${detectedBatHz}Hz)" -ForegroundColor Gray
+
+        Set-ObjectProperty -Object $config.display -Name 'plugged_in_refresh_hz' -Value $detectedAcHz
+        Set-ObjectProperty -Object $config.display -Name 'battery_refresh_hz' -Value $detectedBatHz
+        Set-ObjectProperty -Object $config.presets.Battery -Name 'refresh_hz' -Value $detectedBatHz
+        Set-ObjectProperty -Object $config.presets.CoolGaming -Name 'refresh_hz' -Value $detectedAcHz
+        Set-ObjectProperty -Object $config.presets.MaxPerformance -Name 'refresh_hz' -Value $detectedAcHz
+    }
+    else {
+        Write-Host "  [WARNING] No refresh rates reported; keeping AC=${detectedAcHz}Hz / Battery=${detectedBatHz}Hz." -ForegroundColor Yellow
+    }
+}
+catch {
+    Write-Host "  [WARNING] Display detection failed ($($_.Exception.Message)); keeping AC=${detectedAcHz}Hz / Battery=${detectedBatHz}Hz." -ForegroundColor Yellow
+}
+
+# --- Step 4: Auto-detect Windows Power Plan GUIDs ---
+Write-Host ''
+Write-Host '[3/5] Detecting Windows power plan GUIDs...' -ForegroundColor White
+
+$pluggedPlanSummary = '(none matched)'
+$batteryPlanSummary = '(none matched)'
 
 try {
     $plans = @(Get-PowerPlans)
+    $activePlan = $plans | Where-Object { $_.IsActive } | Select-Object -First 1
+    if ($activePlan) {
+        Write-Host "  Active plan   : '$($activePlan.Name)' ($($activePlan.Guid))" -ForegroundColor Gray
+    }
+
     $pluggedPlan = Resolve-PowerPlan -Mode 'PluggedIn' -PowerConfig $config.power -AvailablePlans $plans
     $batteryPlan = Resolve-PowerPlan -Mode 'Battery' -PowerConfig $config.power -AvailablePlans $plans
 
     if ($pluggedPlan -and $pluggedPlan.Exists) {
-        Write-Host "  PluggedIn plan: '$($pluggedPlan.Name)' ($($pluggedPlan.Guid))" -ForegroundColor Green
-        if ([string]::IsNullOrWhiteSpace([string]$config.power.plugged_in_plan_guid)) {
-            $config.power.plugged_in_plan_guid = $pluggedPlan.Guid
-            $configModified = $true
-        }
+        $pluggedPlanSummary = "'$($pluggedPlan.Name)' ($($pluggedPlan.Guid))"
+        Write-Host "  AC plan       : $pluggedPlanSummary" -ForegroundColor Green
+        Set-ObjectProperty -Object $config.power -Name 'plugged_in_plan_guid' -Value $pluggedPlan.Guid
+        Set-ObjectProperty -Object $config.presets.CoolGaming -Name 'plan_guid' -Value $pluggedPlan.Guid
+        Set-ObjectProperty -Object $config.presets.MaxPerformance -Name 'plan_guid' -Value $pluggedPlan.Guid
     }
-    else {
-        Write-Host '  PluggedIn plan: High Performance not listed (normal on Modern Standby; PERFBOOSTMODE will still toggle).' -ForegroundColor Yellow
+    elseif ($activePlan) {
+        $pluggedPlanSummary = "'$($activePlan.Name)' ($($activePlan.Guid)) [active fallback]"
+        Write-Host "  AC plan       : $pluggedPlanSummary" -ForegroundColor Yellow
+        Set-ObjectProperty -Object $config.power -Name 'plugged_in_plan_guid' -Value $activePlan.Guid
+        Set-ObjectProperty -Object $config.presets.CoolGaming -Name 'plan_guid' -Value $activePlan.Guid
+        Set-ObjectProperty -Object $config.presets.MaxPerformance -Name 'plan_guid' -Value $activePlan.Guid
     }
 
     if ($batteryPlan -and $batteryPlan.Exists) {
-        Write-Host "  Battery plan  : '$($batteryPlan.Name)' ($($batteryPlan.Guid))" -ForegroundColor Green
-        if ([string]::IsNullOrWhiteSpace([string]$config.power.battery_plan_guid)) {
-            $config.power.battery_plan_guid = $batteryPlan.Guid
-            $configModified = $true
-        }
+        $batteryPlanSummary = "'$($batteryPlan.Name)' ($($batteryPlan.Guid))"
+        Write-Host "  Battery plan  : $batteryPlanSummary" -ForegroundColor Green
+        Set-ObjectProperty -Object $config.power -Name 'battery_plan_guid' -Value $batteryPlan.Guid
+        Set-ObjectProperty -Object $config.presets.Battery -Name 'plan_guid' -Value $batteryPlan.Guid
     }
-    else {
-        Write-Host '  Battery plan  : Power Saver not listed (normal on Modern Standby; PERFBOOSTMODE=0 will still apply).' -ForegroundColor Yellow
+    elseif ($activePlan) {
+        $batteryPlanSummary = "'$($activePlan.Name)' ($($activePlan.Guid)) [active fallback]"
+        Write-Host "  Battery plan  : $batteryPlanSummary" -ForegroundColor Yellow
+        Set-ObjectProperty -Object $config.power -Name 'battery_plan_guid' -Value $activePlan.Guid
+        Set-ObjectProperty -Object $config.presets.Battery -Name 'plan_guid' -Value $activePlan.Guid
     }
 }
 catch {
-    Write-Host "  [WARNING] Power plan check failed: $($_.Exception.Message)" -ForegroundColor Yellow
+    Write-Host "  [WARNING] Power plan detection failed: $($_.Exception.Message)" -ForegroundColor Yellow
 }
 
-$acpiAvailable = Test-AcpiGpuInterfaceAvailable -GpuConfig $config.gpu
-if ($acpiAvailable) {
-    Write-Host "  ACPI/WMI      : $($config.gpu.acpi_method_namespace)\$($config.gpu.acpi_class_name) found (Eco Mode supported)." -ForegroundColor Green
+# --- Step 5: Pick Default Preset (1/2/3 Menu) ---
+$selectedPreset = Select-DefaultPresetMenu -Preselected $DefaultPreset
+Set-ObjectProperty -Object $config -Name 'activePreset' -Value $selectedPreset
+
+# Keep legacy top-level power fields synced with the selected preset
+$selectedPresetObj = $config.presets.$selectedPreset
+if ($selectedPreset -ne 'Battery') {
+    Set-ObjectProperty -Object $config.power -Name 'plugged_in_turbo_mode' -Value ([int]$selectedPresetObj.perf_boost_mode)
+    Set-ObjectProperty -Object $config.power -Name 'plugged_in_max_processor_state' -Value ([int]$selectedPresetObj.proc_throttle_max)
+}
+Set-ObjectProperty -Object $config.power -Name 'battery_turbo_mode' -Value ([int]$config.presets.Battery.perf_boost_mode)
+Set-ObjectProperty -Object $config.power -Name 'battery_max_processor_state' -Value ([int]$config.presets.Battery.proc_throttle_max)
+
+# Backup, write, and validate config.json
+$configJson = $config | ConvertTo-Json -Depth 10
+# Validate in-memory JSON before writing
+$null = $configJson | ConvertFrom-Json
+
+if ($DryRun) {
+    if ($configExisted) {
+        Write-Host ''
+        Write-Host "  [DRY-RUN] Would back up existing config.json to '$backupPath'." -ForegroundColor Cyan
+    }
+    Write-Host "  [DRY-RUN] Would write validated config.json with activePreset='$selectedPreset' and gpu.enabled=false." -ForegroundColor Cyan
 }
 else {
-    Write-Host "  ACPI/WMI      : $($config.gpu.acpi_method_namespace)\$($config.gpu.acpi_class_name) not found (will use PnP fallback)." -ForegroundColor Yellow
+    if ($configExisted) {
+        Copy-Item -Path $configPath -Destination $backupPath -Force
+        $backupCreated = $true
+    }
+    Write-Utf8NoBomFile -Path $configPath -Content $configJson
+    # Re-read from disk and validate with ConvertFrom-Json
+    $validated = Get-Content -Path $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -eq $validated -or [string]$validated.activePreset -ne $selectedPreset) {
+        throw 'Post-write config.json validation failed.'
+    }
+    Write-Host ''
+    if ($backupCreated) {
+        Write-Host "  Backed up previous config to config.json.bak" -ForegroundColor Gray
+    }
+    Write-Host "  Saved and validated config.json (ConvertFrom-Json OK)." -ForegroundColor Green
 }
 
-if ($configModified) {
-    if ($DryRun) {
-        Write-Host "  [DRY-RUN] Would update config.json with detected GPU InstanceIds and power plan GUIDs." -ForegroundColor Cyan
-    }
-    else {
-        $json = $config | ConvertTo-Json -Depth 10
-        Write-Utf8NoBomFile -Path $configPath -Content $json
-        Write-Host "  Updated config.json successfully." -ForegroundColor Green
-    }
-}
-
-# --- Step 4: Register Task Scheduler Event ID 105 Trigger ---
+# --- Step 6: Register or Update Task Scheduler Event ID 105 Trigger ---
 Write-Host ''
-Write-Host "[3/4] Registering Task Scheduler trigger (Kernel-Power Event ID 105)..." -ForegroundColor White
+Write-Host "[4/5] Registering Task Scheduler trigger (Kernel-Power Event ID 105)..." -ForegroundColor White
 
 $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $psArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$switchScriptPath`" -Mode Auto"
 
-# XML-escape dynamic fields so paths with spaces or special characters work reliably
 $xmlAuthor   = [System.Security.SecurityElement]::Escape($currentUser)
 $xmlUserId   = [System.Security.SecurityElement]::Escape($currentUser)
 $xmlCommand  = [System.Security.SecurityElement]::Escape($psExe)
@@ -206,8 +495,6 @@ $xmlTaskDesc = [System.Security.SecurityElement]::Escape(
     'Zero-idle-drain AC/battery power switcher triggered by Microsoft-Windows-Kernel-Power Event ID 105.'
 )
 
-# InteractiveToken ensures display refresh rate (user32.dll) and HKCU GPU preferences
-# execute inside the active user desktop session while HighestAvailable avoids UAC prompts.
 $taskXml = @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -257,18 +544,20 @@ $taskXml = @"
 </Task>
 "@
 
+$taskStatus = 'DryRun'
 if ($DryRun) {
-    Write-Host "  [DRY-RUN] Would register scheduled task '$TaskName' for user '$currentUser'." -ForegroundColor Cyan
+    Write-Host "  [DRY-RUN] Would register/update scheduled task '$TaskName' for user '$currentUser'." -ForegroundColor Cyan
     Write-Host "  [DRY-RUN] Command: $psExe $psArgs" -ForegroundColor Gray
 }
 else {
     Register-ScheduledTask -TaskName $TaskName -Xml $taskXml -Force | Out-Null
-    Write-Host "  Registered scheduled task '$TaskName' successfully." -ForegroundColor Green
+    $taskStatus = 'Registered/Updated'
+    Write-Host "  Registered/updated scheduled task '$TaskName' successfully." -ForegroundColor Green
 }
 
-# --- Step 5: Create Desktop Restore Shortcut ---
+# --- Step 7: Create Desktop Recovery Shortcut ---
 Write-Host ''
-Write-Host '[4/4] Creating Desktop recovery shortcut...' -ForegroundColor White
+Write-Host '[5/5] Creating Desktop recovery shortcut...' -ForegroundColor White
 
 $desktopPath = [Environment]::GetFolderPath('Desktop')
 if ([string]::IsNullOrWhiteSpace($desktopPath) -and -not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
@@ -280,7 +569,7 @@ $shortcutPath = if (-not [string]::IsNullOrWhiteSpace($desktopPath)) {
 else {
     ''
 }
-$restoreArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$switchScriptPath`" -Mode PluggedIn"
+$restoreArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$switchScriptPath`" -Preset CoolGaming"
 
 if ([string]::IsNullOrWhiteSpace($shortcutPath)) {
     Write-Host '  [WARNING] Could not resolve Desktop folder path; skipped recovery shortcut creation.' -ForegroundColor Yellow
@@ -294,13 +583,11 @@ else {
     $shortcut.TargetPath = $psExe
     $shortcut.Arguments = $restoreArgs
     $shortcut.WorkingDirectory = $scriptRoot
-    $shortcut.Description = 'Restores Plugged-In Max Performance mode (dGPU on, Turbo Boost on, 144Hz, brightness & RGB restored).'
+    $shortcut.Description = 'Restores CoolGaming AC preset (144Hz, Efficient Aggressive boost 4, max CPU 100%).'
     $shortcut.Save()
     [System.Runtime.InteropServices.Marshal]::ReleaseComObject($shortcut) | Out-Null
     [System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell) | Out-Null
 
-    # Set the "Run as administrator" bit (0x20 at byte offset 0x15) so double-clicking
-    # the recovery shortcut can always re-enable the dGPU and ACPI/WMI settings.
     try {
         $lnkBytes = [System.IO.File]::ReadAllBytes($shortcutPath)
         $lnkBytes[0x15] = $lnkBytes[0x15] -bor 0x20
@@ -313,15 +600,26 @@ else {
     Write-Host "  Created shortcut: $shortcutPath" -ForegroundColor Green
 }
 
+# --- Summary ---
+Write-Host ''
+Write-Host '=== Setup Summary ===' -ForegroundColor White
+Write-Host "  Active Preset : $selectedPreset" -ForegroundColor Green
+Write-Host "  AC Power Plan : $pluggedPlanSummary" -ForegroundColor Gray
+Write-Host "  Battery Plan  : $batteryPlanSummary" -ForegroundColor Gray
+Write-Host "  Refresh Rates : AC=${detectedAcHz}Hz | Battery=${detectedBatHz}Hz" -ForegroundColor Gray
+Write-Host "  iGPU          : $detectedIgpuName" -ForegroundColor Gray
+Write-Host "  dGPU          : $detectedDgpuName" -ForegroundColor Gray
+Write-Host "  GPU Switching : DISABLED (gpu.enabled = false; safe v1.0.0 default)" -ForegroundColor Gray
+Write-Host "  Config Backup : $(if ($backupCreated) { 'config.json.bak created' } elseif ($DryRun -and $configExisted) { 'would create config.json.bak' } else { 'none (new config)' })" -ForegroundColor Gray
+Write-Host "  Scheduled Task: $TaskName ($taskStatus)" -ForegroundColor Gray
 Write-Host ''
 if ($DryRun) {
-    Write-Host 'Dry-run complete. Re-run setup.ps1 as Administrator (without -DryRun) to install.' -ForegroundColor Cyan
+    Write-Host 'Dry-run complete. Re-run setup.ps1 as Administrator (without -DryRun) to apply.' -ForegroundColor Cyan
 }
 else {
-    Write-Host 'Setup complete!' -ForegroundColor Green
-    Write-Host 'Recommended next steps:' -ForegroundColor White
-    Write-Host '  1. Preview Battery mode safely : .\switch.ps1 -Mode Battery -DryRun' -ForegroundColor Gray
-    Write-Host '  2. Preview PluggedIn mode      : .\switch.ps1 -Mode PluggedIn -DryRun' -ForegroundColor Gray
-    Write-Host '  3. Unplug/re-plug AC charger and check logs\switch_history.csv' -ForegroundColor Gray
+    Write-Host 'Setup complete! Switch presets anytime with:' -ForegroundColor Green
+    Write-Host '  .\switch.ps1 -Preset CoolGaming' -ForegroundColor Gray
+    Write-Host '  .\switch.ps1 -Preset MaxPerformance' -ForegroundColor Gray
+    Write-Host '  .\switch.ps1 -Preset Battery' -ForegroundColor Gray
 }
 Write-Host ''

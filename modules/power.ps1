@@ -190,6 +190,9 @@ function Set-PowerProfile {
             $targetTurbo = [int]$powerConfig.battery_turbo_mode
             $turboName = if ($script:PerfBoostLabels.ContainsKey($targetTurbo)) { $script:PerfBoostLabels[$targetTurbo] } else { 'Custom' }
             $turboLabel = "$turboName ($targetTurbo)"
+            if ($powerConfig.PSObject.Properties['battery_max_processor_state'] -and $null -ne $powerConfig.battery_max_processor_state) {
+                $targetThrottleMax = [int]$powerConfig.battery_max_processor_state
+            }
         }
 
         if ($targetTurbo -lt 0 -or $targetTurbo -gt 6) {
