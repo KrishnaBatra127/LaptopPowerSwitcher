@@ -10,9 +10,20 @@
 
 Set-StrictMode -Version Latest
 
-# Standard Windows powercfg GUIDs for Processor Performance Boost Mode
-$script:SubgroupProcessorGuid = '54533251-82be-4824-96c1-47b60b740d00'
-$script:SettingPerfBoostGuid  = 'be337238-0d82-4146-a960-4f3749d470c7'
+# Standard Windows powercfg GUIDs for processor power settings
+$script:SubgroupProcessorGuid      = '54533251-82be-4824-96c1-47b60b740d00'
+$script:SettingPerfBoostGuid       = 'be337238-0d82-4146-a960-4f3749d470c7'
+$script:SettingProcThrottleMaxGuid = 'bc5038f7-23e0-4960-96da-33abaf5935ec'
+
+$script:PerfBoostLabels = @{
+    0 = 'Disabled'
+    1 = 'Enabled'
+    2 = 'Aggressive'
+    3 = 'Efficient Enabled'
+    4 = 'Efficient Aggressive'
+    5 = 'Aggressive At Guaranteed'
+    6 = 'Efficient Aggressive At Guaranteed'
+}
 
 function Get-PowerPlans {
     <#
@@ -163,17 +174,29 @@ function Set-PowerProfile {
         $activePlan = $plans | Where-Object { $_.IsActive } | Select-Object -First 1
         $targetPlan = Resolve-PowerPlan -Mode $Mode -PowerConfig $powerConfig -AvailablePlans $plans
 
+        $targetThrottleMax = $null
         if ($Mode -eq 'PluggedIn') {
             $targetTurbo = [int]$powerConfig.plugged_in_turbo_mode
-            $turboLabel = "Enabled/Aggressive ($targetTurbo)"
+            $turboName = if ($script:PerfBoostLabels.ContainsKey($targetTurbo)) { $script:PerfBoostLabels[$targetTurbo] } else { 'Custom' }
+            $turboLabel = "$turboName ($targetTurbo)"
+            $targetThrottleMax = if ($powerConfig.PSObject.Properties['plugged_in_max_processor_state']) {
+                [int]$powerConfig.plugged_in_max_processor_state
+            }
+            else {
+                100
+            }
         }
         else {
             $targetTurbo = [int]$powerConfig.battery_turbo_mode
-            $turboLabel = "Disabled/Quiet ($targetTurbo)"
+            $turboName = if ($script:PerfBoostLabels.ContainsKey($targetTurbo)) { $script:PerfBoostLabels[$targetTurbo] } else { 'Custom' }
+            $turboLabel = "$turboName ($targetTurbo)"
         }
 
         if ($targetTurbo -lt 0 -or $targetTurbo -gt 6) {
             throw "Invalid PERFBOOSTMODE value '$targetTurbo'. Expected an integer between 0 and 6."
+        }
+        if ($null -ne $targetThrottleMax -and ($targetThrottleMax -lt 5 -or $targetThrottleMax -gt 100)) {
+            throw "Invalid PROCTHROTTLEMAX value '$targetThrottleMax'. Expected an integer between 5 and 100."
         }
 
         # Save previous state before entering Battery mode (real runs only)
@@ -221,8 +244,11 @@ function Set-PowerProfile {
             $warnings += "No power plan matched for mode '$Mode'. Keeping current active plan."
         }
 
-        # Step 2: Set CPU Turbo Boost mode (PERFBOOSTMODE) on active scheme
+        # Step 2: Set CPU Turbo Boost mode (PERFBOOSTMODE) and PluggedIn PROCTHROTTLEMAX on active scheme
         if ($DryRun) {
+            if ($null -ne $targetThrottleMax) {
+                $actions += "[DRY-RUN] Would set PROCTHROTTLEMAX (AC & DC) to ${targetThrottleMax}% on SCHEME_CURRENT."
+            }
             $actions += "[DRY-RUN] Would set PERFBOOSTMODE (AC & DC) to $turboLabel on SCHEME_CURRENT."
             return [PSCustomObject]@{
                 Module  = 'power'
@@ -234,6 +260,20 @@ function Set-PowerProfile {
 
         # Apply to both AC and DC so manual testing (-Mode Battery while plugged in)
         # immediately reflects the requested boost behavior.
+        if ($null -ne $targetThrottleMax) {
+            $maxAcOut = & powercfg /setacvalueindex SCHEME_CURRENT $script:SubgroupProcessorGuid $script:SettingProcThrottleMaxGuid $targetThrottleMax 2>&1
+            $maxAcCode = $LASTEXITCODE
+            $maxDcOut = & powercfg /setdcvalueindex SCHEME_CURRENT $script:SubgroupProcessorGuid $script:SettingProcThrottleMaxGuid $targetThrottleMax 2>&1
+            $maxDcCode = $LASTEXITCODE
+            if ($maxAcCode -eq 0 -and $maxDcCode -eq 0) {
+                $actions += "Set CPU PROCTHROTTLEMAX (AC & DC) to ${targetThrottleMax}%."
+            }
+            else {
+                $maxErrText = (@($maxAcOut, $maxDcOut) | ForEach-Object { [string]$_ }) -join ' '
+                $warnings += "powercfg returned non-zero while updating PROCTHROTTLEMAX: $($maxErrText.Trim())"
+            }
+        }
+
         $acOut = & powercfg /setacvalueindex SCHEME_CURRENT $script:SubgroupProcessorGuid $script:SettingPerfBoostGuid $targetTurbo 2>&1
         $acCode = $LASTEXITCODE
         $dcOut = & powercfg /setdcvalueindex SCHEME_CURRENT $script:SubgroupProcessorGuid $script:SettingPerfBoostGuid $targetTurbo 2>&1

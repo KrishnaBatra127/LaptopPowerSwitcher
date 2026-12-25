@@ -36,8 +36,9 @@
                                                 "Silent"
                                             ],
                   "battery_fallback_guid":  "a1841308-3541-4fab-bc81-f71556f20b4a",
-                  "plugged_in_turbo_mode":  2,
-                  "battery_turbo_mode":  0
+                  "plugged_in_turbo_mode":  4,
+                  "battery_turbo_mode":  0,
+                  "plugged_in_max_processor_state":  100
               },
     "display":  {
                     "display_device_name":  "",
@@ -49,7 +50,7 @@
                     "restore_previous_refresh_rate":  false
                 },
     "gpu":  {
-                "enabled":  true,
+                "enabled":  false,
                 "method":  "acpi",
                 "require_igpu_healthy":  true,
                 "set_windows_graphics_preference":  true,

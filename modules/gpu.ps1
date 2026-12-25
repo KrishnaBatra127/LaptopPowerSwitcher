@@ -458,7 +458,6 @@ function Set-GpuProfile {
         $dgpuName = 'Dedicated GPU'
     }
 
-    $resetWaitMs = [Math]::Max(0, [int]$gpuConfig.reset_wait_ms)
     $vendorProfile = ([string]$Config.vendor_profile).Trim().ToLowerInvariant()
     $acpiProfileSupported = $vendorProfile -like 'asus_*'
 
@@ -638,9 +637,6 @@ function Set-GpuProfile {
                     $acpiTried = $true
                     $null = Invoke-AcpiEcoMode -EnableEcoMode $false -GpuConfig $gpuConfig
                     $actions += "Disabled ACPI/WMI Eco Mode to restore '$dgpuName' power."
-                    if ($resetWaitMs -gt 0) {
-                        Start-Sleep -Milliseconds $resetWaitMs
-                    }
                 }
                 elseif ($method -eq 'acpi') {
                     throw "ACPI/WMI interface '$($gpuConfig.acpi_method_namespace)\$($gpuConfig.acpi_class_name)' is not available."
@@ -666,9 +662,6 @@ function Set-GpuProfile {
                 if ($current -and $current.Status -ne 'OK') {
                     Enable-PnpDevice -InstanceId $dgpuId -Confirm:$false -ErrorAction Stop
                     $actions += "Enabled dedicated GPU '$dgpuName' via PnP."
-                    if ($resetWaitMs -gt 0) {
-                        Start-Sleep -Milliseconds $resetWaitMs
-                    }
                 }
                 elseif ($current -and $current.Status -eq 'OK') {
                     $actions += "Dedicated GPU '$dgpuName' is online (Status=OK)."
