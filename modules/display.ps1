@@ -11,6 +11,10 @@
 
 Set-StrictMode -Version Latest
 
+# Standard Windows powercfg GUIDs for display brightness
+$script:SubgroupVideoGuid      = '7516b95f-f776-4464-8c53-06167f40cc99'
+$script:SettingVideoNormalGuid = 'aded5e82-b909-4619-9949-f5d71dac0bcb'
+
 function Initialize-DisplayNativeApi {
     <#
     .SYNOPSIS
@@ -247,6 +251,41 @@ function Set-ScreenBrightness {
     return $clamped
 }
 
+function Set-PowerPlanBrightness {
+    <#
+    .SYNOPSIS
+        Syncs powercfg VIDEONORMALLEVEL AC/DC indices on SCHEME_CURRENT and activates it.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [int]$AcPercent,
+
+        [Parameter(Mandatory = $true)]
+        [int]$DcPercent
+    )
+
+    $acClamped = [Math]::Max(0, [Math]::Min(100, $AcPercent))
+    $dcClamped = [Math]::Max(0, [Math]::Min(100, $DcPercent))
+
+    $acOut = & powercfg /setacvalueindex SCHEME_CURRENT $script:SubgroupVideoGuid $script:SettingVideoNormalGuid $acClamped 2>&1
+    $acCode = $LASTEXITCODE
+    $dcOut = & powercfg /setdcvalueindex SCHEME_CURRENT $script:SubgroupVideoGuid $script:SettingVideoNormalGuid $dcClamped 2>&1
+    $dcCode = $LASTEXITCODE
+    $applyOut = & powercfg /setactive SCHEME_CURRENT 2>&1
+    $applyCode = $LASTEXITCODE
+
+    if ($acCode -ne 0 -or $dcCode -ne 0 -or $applyCode -ne 0) {
+        $errText = (@($acOut, $dcOut, $applyOut) | ForEach-Object { [string]$_ }) -join ' '
+        throw "powercfg failed while syncing VIDEONORMALLEVEL: $($errText.Trim())"
+    }
+
+    return [PSCustomObject]@{
+        AcPercent = $acClamped
+        DcPercent = $dcClamped
+    }
+}
+
 function Set-DisplayProfile {
     <#
     .SYNOPSIS
@@ -318,7 +357,13 @@ function Set-DisplayProfile {
 
     # --- Step 2: Brightness ---
     try {
-        $currentBrightness = Get-CurrentScreenBrightness
+        $currentBrightness = $null
+        try {
+            $currentBrightness = Get-CurrentScreenBrightness
+        }
+        catch {
+            $warnings += "Could not read current brightness via WMI: $($_.Exception.Message)"
+        }
 
         if ($Mode -eq 'PluggedIn') {
             $targetBrightness = [int]$displayConfig.plugged_in_brightness
@@ -328,6 +373,8 @@ function Set-DisplayProfile {
                     $targetBrightness = $savedBrightness
                 }
             }
+            $acBrightness = [Math]::Max(0, [Math]::Min(100, $targetBrightness))
+            $dcBrightness = [Math]::Max(0, [Math]::Min(100, [int]$displayConfig.battery_brightness))
         }
         else {
             $targetBrightness = [int]$displayConfig.battery_brightness
@@ -336,15 +383,30 @@ function Set-DisplayProfile {
                     $State['previous_brightness'] = $currentBrightness
                 }
             }
+            $acBrightness = [Math]::Max(0, [Math]::Min(100, [int]$displayConfig.plugged_in_brightness))
+            $dcBrightness = [Math]::Max(0, [Math]::Min(100, $targetBrightness))
         }
 
         $targetBrightness = [Math]::Max(0, [Math]::Min(100, $targetBrightness))
 
         if ($DryRun) {
             $currentLabel = if ($null -ne $currentBrightness) { "${currentBrightness}%" } else { 'unknown' }
+            $actions += "[DRY-RUN] Would set VIDEONORMALLEVEL on SCHEME_CURRENT: AC=${acBrightness}%, DC=${dcBrightness}% and run powercfg /setactive SCHEME_CURRENT."
+            $actions += '[DRY-RUN] Would wait 500ms before applying WmiSetBrightness.'
             $actions += "[DRY-RUN] Would set screen brightness from $currentLabel to ${targetBrightness}%."
         }
         else {
+            # 1. Sync powercfg VIDEONORMALLEVEL AC/DC indices and activate SCHEME_CURRENT first
+            try {
+                $synced = Set-PowerPlanBrightness -AcPercent $acBrightness -DcPercent $dcBrightness
+                $actions += "Synced powercfg VIDEONORMALLEVEL (AC=$($synced.AcPercent)%, DC=$($synced.DcPercent)%) and activated SCHEME_CURRENT."
+            }
+            catch {
+                $warnings += "powercfg brightness sync warning: $($_.Exception.Message)"
+            }
+
+            # 2. Brief settle delay after powercfg /setactive before calling WmiSetBrightness last
+            Start-Sleep -Milliseconds 500
             $applied = Set-ScreenBrightness -Percent $targetBrightness
             $actions += "Set screen brightness to ${applied}%."
         }

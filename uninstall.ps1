@@ -74,7 +74,7 @@ if (-not $DryRun -and -not (Test-UninstallElevated)) {
 
 # --- Step 1: Remove Scheduled Task ---
 Write-Host ''
-Write-Host '[1/4] Removing Task Scheduler task...' -ForegroundColor White
+Write-Host '[1/5] Removing Task Scheduler task...' -ForegroundColor White
 $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 if ($existingTask) {
     if ($DryRun) {
@@ -89,9 +89,38 @@ else {
     Write-Host "  Scheduled task '$TaskName' not found (already removed)." -ForegroundColor DarkGray
 }
 
-# --- Step 2: Remove Desktop Recovery Shortcut ---
+# --- Step 2: Re-enable Competing ASUS Tasks (if disabled) ---
 Write-Host ''
-Write-Host '[2/4] Removing Desktop recovery shortcut...' -ForegroundColor White
+Write-Host '[2/5] Checking competing ASUS tasks to re-enable...' -ForegroundColor White
+$competingTasks = @(
+    [PSCustomObject]@{ Path = '\';      Name = 'ASUSSmartDisplayControl'; Label = '\ASUSSmartDisplayControl' },
+    [PSCustomObject]@{ Path = '\ASUS\'; Name = 'AcPowerNotification';     Label = '\ASUS\AcPowerNotification' }
+)
+foreach ($ct in $competingTasks) {
+    $taskObj = Get-ScheduledTask -TaskPath $ct.Path -TaskName $ct.Name -ErrorAction SilentlyContinue
+    if (-not $taskObj) {
+        Write-Host "  $($ct.Label) not found (skipped)." -ForegroundColor DarkGray
+    }
+    elseif ($taskObj.State -ne 'Disabled') {
+        Write-Host "  $($ct.Label) is already enabled (State=$($taskObj.State))." -ForegroundColor DarkGray
+    }
+    elseif ($DryRun) {
+        Write-Host "  [DRY-RUN] Would re-enable $($ct.Label)." -ForegroundColor Cyan
+    }
+    else {
+        try {
+            Enable-ScheduledTask -TaskPath $ct.Path -TaskName $ct.Name -ErrorAction Stop | Out-Null
+            Write-Host "  Re-enabled $($ct.Label)." -ForegroundColor Green
+        }
+        catch {
+            Write-Host "  [WARNING] Failed to re-enable $($ct.Label): $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+}
+
+# --- Step 3: Remove Desktop Recovery Shortcut ---
+Write-Host ''
+Write-Host '[3/5] Removing Desktop recovery shortcut...' -ForegroundColor White
 $desktopPath = [Environment]::GetFolderPath('Desktop')
 if ([string]::IsNullOrWhiteSpace($desktopPath) -and -not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
     $desktopPath = Join-Path $env:USERPROFILE 'Desktop'
@@ -130,7 +159,7 @@ else {
 
 # --- Step 3: Restore Default / Plugged-In Settings ---
 Write-Host ''
-Write-Host '[3/4] Restoring default Plugged-In settings...' -ForegroundColor White
+Write-Host '[4/5] Restoring default Plugged-In settings...' -ForegroundColor White
 if ($SkipRestore) {
     Write-Host '  Skipped (-SkipRestore specified).' -ForegroundColor DarkGray
 }
@@ -149,7 +178,7 @@ else {
 
 # --- Step 4: Optional Log Cleanup ---
 Write-Host ''
-Write-Host '[4/4] Cleaning up generated logs...' -ForegroundColor White
+Write-Host '[5/5] Cleaning up generated logs...' -ForegroundColor White
 if ($RemoveLogs) {
     $logDir = Join-Path $scriptRoot 'logs'
     if (Test-Path -Path $logDir) {

@@ -10,7 +10,7 @@
                                     "proc_throttle_max":  99,
                                     "refresh_hz":  60,
                                     "brightness":  30,
-                                    "gpu_enabled":  false,
+                                    "gpu_enabled":  true,
                                     "rgb_brightness":  0
                                 },
                     "CoolGaming":  {
@@ -20,7 +20,7 @@
                                        "proc_throttle_max":  100,
                                        "refresh_hz":  144,
                                        "brightness":  80,
-                                       "gpu_enabled":  false,
+                                       "gpu_enabled":  true,
                                        "rgb_brightness":  2
                                    },
                     "MaxPerformance":  {
@@ -30,7 +30,7 @@
                                            "proc_throttle_max":  100,
                                            "refresh_hz":  144,
                                            "brightness":  80,
-                                           "gpu_enabled":  false,
+                                           "gpu_enabled":  true,
                                            "rgb_brightness":  2
                                        }
                 },
@@ -84,7 +84,23 @@
                     "restore_previous_refresh_rate":  false
                 },
     "gpu":  {
-                "enabled":  false,
+                "enabled":  true,
+                "onlyToggleWhenIdle":  true,
+                "idleIgnoreProcesses":  [
+                                            "dwm.exe",
+                                            "explorer.exe",
+                                            "chrome.exe",
+                                            "msedge.exe",
+                                            "firefox.exe",
+                                            "EpicGamesLauncher.exe",
+                                            "EOSOverlayRenderer-Win64-Shipping.exe",
+                                            "steam.exe",
+                                            "steamwebhelper.exe",
+                                            "ArmouryCrate.exe",
+                                            "SearchHost.exe",
+                                            "StartMenuExperienceHost.exe",
+                                            "ShellExperienceHost.exe"
+                                        ],
                 "method":  "acpi",
                 "require_igpu_healthy":  true,
                 "set_windows_graphics_preference":  true,

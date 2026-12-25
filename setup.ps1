@@ -25,6 +25,10 @@
 .PARAMETER DefaultPreset
     Optional preset to skip the interactive 1/2/3 menu (Battery, CoolGaming, MaxPerformance).
 
+.PARAMETER DisableCompetingTasks
+    Opt-in switch to stop & disable competing ASUS tasks
+    (\ASUSSmartDisplayControl and \ASUS\AcPowerNotification) without prompting.
+
 .PARAMETER DryRun
     Previews hardware detection, preset config, task registration, and shortcut
     creation without modifying files, Task Scheduler, or the Desktop.
@@ -47,6 +51,9 @@ param(
     [Parameter()]
     [ValidateSet('', 'Battery', 'CoolGaming', 'MaxPerformance')]
     [string]$DefaultPreset = '',
+
+    [Parameter()]
+    [switch]$DisableCompetingTasks,
 
     [Parameter()]
     [switch]$DryRun
@@ -157,6 +164,22 @@ function New-DefaultConfigObject {
         }
         gpu            = [ordered]@{
             enabled                             = $false
+            onlyToggleWhenIdle                  = $true
+            idleIgnoreProcesses                 = @(
+                'dwm.exe'
+                'explorer.exe'
+                'chrome.exe'
+                'msedge.exe'
+                'firefox.exe'
+                'EpicGamesLauncher.exe'
+                'EOSOverlayRenderer-Win64-Shipping.exe'
+                'steam.exe'
+                'steamwebhelper.exe'
+                'ArmouryCrate.exe'
+                'SearchHost.exe'
+                'StartMenuExperienceHost.exe'
+                'ShellExperienceHost.exe'
+            )
             method                              = 'acpi'
             require_igpu_healthy                = $true
             set_windows_graphics_preference     = $true
@@ -298,10 +321,21 @@ else {
 if ($null -eq $config.PSObject.Properties['gpu'] -or $null -eq $config.gpu) {
     Set-ObjectProperty -Object $config -Name 'gpu' -Value $defaultTemplate.gpu
 }
-# Keep stable v1.0.0 behavior: GPU ACPI/WMI Eco Mode toggle stays disabled by default
-Set-ObjectProperty -Object $config.gpu -Name 'enabled' -Value $false
+if ($null -eq $config.gpu.PSObject.Properties['enabled'] -or $null -eq $config.gpu.enabled) {
+    Set-ObjectProperty -Object $config.gpu -Name 'enabled' -Value $false
+}
+if ($null -eq $config.gpu.PSObject.Properties['onlyToggleWhenIdle'] -or $null -eq $config.gpu.onlyToggleWhenIdle) {
+    Set-ObjectProperty -Object $config.gpu -Name 'onlyToggleWhenIdle' -Value $true
+}
+if ($null -eq $config.gpu.PSObject.Properties['idleIgnoreProcesses'] -or $null -eq $config.gpu.idleIgnoreProcesses) {
+    Set-ObjectProperty -Object $config.gpu -Name 'idleIgnoreProcesses' -Value $defaultTemplate.gpu.idleIgnoreProcesses
+}
+# Keep each preset's gpu_enabled aligned with gpu.enabled only when missing (never clobber user choice)
+$gpuDefaultEnabled = [bool]$config.gpu.enabled
 foreach ($presetKey in @('Battery', 'CoolGaming', 'MaxPerformance')) {
-    Set-ObjectProperty -Object $config.presets.$presetKey -Name 'gpu_enabled' -Value $false
+    if ($null -eq $config.presets.$presetKey.PSObject.Properties['gpu_enabled'] -or $null -eq $config.presets.$presetKey.gpu_enabled) {
+        Set-ObjectProperty -Object $config.presets.$presetKey -Name 'gpu_enabled' -Value $gpuDefaultEnabled
+    }
 }
 
 # --- Step 2: Auto-detect Hardware (read-only; never toggles ACPI/WMI Eco Mode) ---
@@ -458,7 +492,7 @@ if ($DryRun) {
         Write-Host ''
         Write-Host "  [DRY-RUN] Would back up existing config.json to '$backupPath'." -ForegroundColor Cyan
     }
-    Write-Host "  [DRY-RUN] Would write validated config.json with activePreset='$selectedPreset' and gpu.enabled=false." -ForegroundColor Cyan
+    Write-Host "  [DRY-RUN] Would write validated config.json with activePreset='$selectedPreset' and gpu.enabled=$($config.gpu.enabled)." -ForegroundColor Cyan
 }
 else {
     if ($configExisted) {
@@ -478,18 +512,65 @@ else {
     Write-Host "  Saved and validated config.json (ConvertFrom-Json OK)." -ForegroundColor Green
 }
 
+# --- Step 5b: Sync powercfg VIDEONORMALLEVEL brightness to preset values ---
+Write-Host ''
+Write-Host '[4/6] Syncing Windows power plan brightness (VIDEONORMALLEVEL)...' -ForegroundColor White
+
+$subVideoGuid = '7516b95f-f776-4464-8c53-06167f40cc99'
+$videoNormalGuid = 'aded5e82-b909-4619-9949-f5d71dac0bcb'
+$acPresetForBrightness = if ($selectedPreset -ne 'Battery') { $selectedPreset } else { 'CoolGaming' }
+$acBrightnessVal = [Math]::Max(0, [Math]::Min(100, [int]$config.presets.$acPresetForBrightness.brightness))
+$dcBrightnessVal = [Math]::Max(0, [Math]::Min(100, [int]$config.presets.Battery.brightness))
+
+$acPlanGuid = [string]$config.power.plugged_in_plan_guid
+$batPlanGuid = [string]$config.power.battery_plan_guid
+$plansToSync = @()
+if (-not [string]::IsNullOrWhiteSpace($acPlanGuid)) {
+    $plansToSync += [PSCustomObject]@{ Label = "AC plan ($acPlanGuid)"; Guid = $acPlanGuid }
+}
+if (-not [string]::IsNullOrWhiteSpace($batPlanGuid) -and $batPlanGuid -ne $acPlanGuid) {
+    $plansToSync += [PSCustomObject]@{ Label = "Battery plan ($batPlanGuid)"; Guid = $batPlanGuid }
+}
+
+foreach ($planTarget in $plansToSync) {
+    if ($DryRun) {
+        Write-Host "  [DRY-RUN] Would set VIDEONORMALLEVEL on $($planTarget.Label): AC=${acBrightnessVal}%, DC=${dcBrightnessVal}%." -ForegroundColor Cyan
+    }
+    else {
+        try {
+            $null = & powercfg /setacvalueindex $planTarget.Guid $subVideoGuid $videoNormalGuid $acBrightnessVal 2>&1
+            $acCode = $LASTEXITCODE
+            $null = & powercfg /setdcvalueindex $planTarget.Guid $subVideoGuid $videoNormalGuid $dcBrightnessVal 2>&1
+            $dcCode = $LASTEXITCODE
+            if ($acCode -eq 0 -and $dcCode -eq 0) {
+                Write-Host "  Synced $($planTarget.Label): AC=${acBrightnessVal}%, DC=${dcBrightnessVal}%." -ForegroundColor Green
+            }
+            else {
+                Write-Host "  [WARNING] powercfg returned non-zero syncing VIDEONORMALLEVEL on $($planTarget.Label)." -ForegroundColor Yellow
+            }
+        }
+        catch {
+            Write-Host "  [WARNING] Could not sync VIDEONORMALLEVEL on $($planTarget.Label): $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+}
+if (-not $DryRun -and $plansToSync.Count -gt 0) {
+    $null = & powercfg /setactive SCHEME_CURRENT 2>&1
+}
+
 # --- Step 6: Register or Update Task Scheduler Event ID 105 Trigger ---
 Write-Host ''
-Write-Host "[4/5] Registering Task Scheduler trigger (Kernel-Power Event ID 105)..." -ForegroundColor White
+Write-Host "[5/6] Registering Task Scheduler trigger (Kernel-Power Event ID 105)..." -ForegroundColor White
 
 $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$psArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$switchScriptPath`" -Mode Auto"
+$conhostExe = Join-Path $env:WINDIR 'System32\conhost.exe'
+$taskArgs = "--headless powershell.exe -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$switchScriptPath`" -Mode Auto"
 
 $xmlAuthor   = [System.Security.SecurityElement]::Escape($currentUser)
 $xmlUserId   = [System.Security.SecurityElement]::Escape($currentUser)
-$xmlCommand  = [System.Security.SecurityElement]::Escape($psExe)
-$xmlArgs     = [System.Security.SecurityElement]::Escape($psArgs)
+$xmlCommand  = [System.Security.SecurityElement]::Escape($conhostExe)
+$xmlArgs     = [System.Security.SecurityElement]::Escape($taskArgs)
 $xmlWorkDir  = [System.Security.SecurityElement]::Escape($scriptRoot)
 $xmlTaskDesc = [System.Security.SecurityElement]::Escape(
     'Zero-idle-drain AC/battery power switcher triggered by Microsoft-Windows-Kernel-Power Event ID 105.'
@@ -516,7 +597,7 @@ $taskXml = @"
     </Principal>
   </Principals>
   <Settings>
-    <MultipleInstancesPolicy>Queue</MultipleInstancesPolicy>
+    <MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>
@@ -547,7 +628,7 @@ $taskXml = @"
 $taskStatus = 'DryRun'
 if ($DryRun) {
     Write-Host "  [DRY-RUN] Would register/update scheduled task '$TaskName' for user '$currentUser'." -ForegroundColor Cyan
-    Write-Host "  [DRY-RUN] Command: $psExe $psArgs" -ForegroundColor Gray
+    Write-Host "  [DRY-RUN] Command: $conhostExe $taskArgs" -ForegroundColor Gray
 }
 else {
     Register-ScheduledTask -TaskName $TaskName -Xml $taskXml -Force | Out-Null
@@ -555,9 +636,72 @@ else {
     Write-Host "  Registered/updated scheduled task '$TaskName' successfully." -ForegroundColor Green
 }
 
+# --- Step 6b: Optional Opt-In to Stop & Disable Competing ASUS Tasks ---
+$competingTasks = @(
+    [PSCustomObject]@{ Path = '\';      Name = 'ASUSSmartDisplayControl'; Label = '\ASUSSmartDisplayControl' },
+    [PSCustomObject]@{ Path = '\ASUS\'; Name = 'AcPowerNotification';     Label = '\ASUS\AcPowerNotification' }
+)
+$foundCompeting = @()
+foreach ($ct in $competingTasks) {
+    $taskObj = Get-ScheduledTask -TaskPath $ct.Path -TaskName $ct.Name -ErrorAction SilentlyContinue
+    if ($taskObj) {
+        $foundCompeting += [PSCustomObject]@{ Def = $ct; Task = $taskObj }
+    }
+}
+
+$competingStatus = 'None found'
+if ($foundCompeting.Count -gt 0) {
+    $foundLabels = ($foundCompeting | ForEach-Object { "$($_.Def.Label) ($($_.Task.State))" }) -join ', '
+    $shouldDisable = [bool]$DisableCompetingTasks
+
+    if (-not $shouldDisable) {
+        if ($DryRun) {
+            Write-Host ''
+            Write-Host "  [DRY-RUN] Found competing ASUS task(s): $foundLabels" -ForegroundColor Cyan
+            Write-Host '  [DRY-RUN] Would prompt [y/N] to stop & disable them (opt-in).' -ForegroundColor Cyan
+            $competingStatus = 'Would prompt (opt-in)'
+        }
+        else {
+            Write-Host ''
+            Write-Host "Competing ASUS power/display task(s) detected: $foundLabels" -ForegroundColor Yellow
+            Write-Host 'These can override refresh rate or brightness on AC plug/unplug.' -ForegroundColor Gray
+            $ans = ''
+            try { $ans = Read-Host 'Stop and disable these competing tasks now? [y/N]' } catch { $ans = 'n' }
+            $shouldDisable = ($ans.Trim() -match '^(y|yes)$')
+            if (-not $shouldDisable) { $competingStatus = 'Kept enabled (declined)' }
+        }
+    }
+
+    if ($shouldDisable) {
+        $disabledList = @()
+        foreach ($entry in $foundCompeting) {
+            if ($DryRun) {
+                Write-Host "  [DRY-RUN] Would stop & disable $($entry.Def.Label)." -ForegroundColor Cyan
+                $disabledList += $entry.Def.Label
+            }
+            else {
+                try {
+                    if ($entry.Task.State -eq 'Running') {
+                        Stop-ScheduledTask -TaskPath $entry.Def.Path -TaskName $entry.Def.Name -ErrorAction SilentlyContinue
+                    }
+                    if ($entry.Task.State -ne 'Disabled') {
+                        Disable-ScheduledTask -TaskPath $entry.Def.Path -TaskName $entry.Def.Name -ErrorAction Stop | Out-Null
+                    }
+                    Write-Host "  Stopped & disabled $($entry.Def.Label)." -ForegroundColor Green
+                    $disabledList += $entry.Def.Label
+                }
+                catch {
+                    Write-Host "  [WARNING] Failed to disable $($entry.Def.Label): $($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            }
+        }
+        $competingStatus = if ($DryRun) { "Would disable: $($disabledList -join ', ')" } else { "Disabled: $($disabledList -join ', ')" }
+    }
+}
+
 # --- Step 7: Create Desktop Recovery Shortcut ---
 Write-Host ''
-Write-Host '[5/5] Creating Desktop recovery shortcut...' -ForegroundColor White
+Write-Host '[6/6] Creating Desktop recovery shortcut...' -ForegroundColor White
 
 $desktopPath = [Environment]::GetFolderPath('Desktop')
 if ([string]::IsNullOrWhiteSpace($desktopPath) -and -not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
@@ -609,7 +753,9 @@ Write-Host "  Battery Plan  : $batteryPlanSummary" -ForegroundColor Gray
 Write-Host "  Refresh Rates : AC=${detectedAcHz}Hz | Battery=${detectedBatHz}Hz" -ForegroundColor Gray
 Write-Host "  iGPU          : $detectedIgpuName" -ForegroundColor Gray
 Write-Host "  dGPU          : $detectedDgpuName" -ForegroundColor Gray
-Write-Host "  GPU Switching : DISABLED (gpu.enabled = false; safe v1.0.0 default)" -ForegroundColor Gray
+Write-Host "  GPU Switching : $(if ($config.gpu.enabled) { 'ENABLED' } else { 'DISABLED' }) (onlyToggleWhenIdle=$($config.gpu.onlyToggleWhenIdle))" -ForegroundColor Gray
+Write-Host "  BrightnessSync: AC=${acBrightnessVal}% | DC=${dcBrightnessVal}% (VIDEONORMALLEVEL)" -ForegroundColor Gray
+Write-Host "  CompetingTasks: $competingStatus" -ForegroundColor Gray
 Write-Host "  Config Backup : $(if ($backupCreated) { 'config.json.bak created' } elseif ($DryRun -and $configExisted) { 'would create config.json.bak' } else { 'none (new config)' })" -ForegroundColor Gray
 Write-Host "  Scheduled Task: $TaskName ($taskStatus)" -ForegroundColor Gray
 Write-Host ''

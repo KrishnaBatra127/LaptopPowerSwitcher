@@ -555,7 +555,7 @@ try {
             $notesList = @()
             foreach ($key in @('power', 'gpu', 'display', 'rgb')) {
                 $res = $results[$key]
-                if ($res.Status -in @('Warning', 'Failed')) {
+                if ($res.Status -in @('Warning', 'Failed') -or ($key -eq 'gpu' -and $res.Message -like 'Skipping Eco Mode:*')) {
                     $notesList += "$key`: $($res.Message)"
                 }
             }

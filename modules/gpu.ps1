@@ -379,6 +379,162 @@ function Invoke-AcpiEcoMode {
     return $returnCode
 }
 
+function Test-GpuInUse {
+    <#
+    .SYNOPSIS
+        Checks whether any non-ignored process is actively using the dedicated GPU via nvidia-smi.
+        Fails safe (returns InUse=$true) if nvidia-smi is unavailable or errors so
+        Eco Mode never interrupts or crashes an active game.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [string[]]$IgnoreProcesses = @(),
+
+        [Parameter()]
+        [string[]]$FallbackProcessNames = @()
+    )
+
+    $allDetected = @()
+    $blockingProcesses = @()
+    $ignoredProcesses = @()
+    $ignoreSet = @($IgnoreProcesses | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Where-Object { $_ -ne '' })
+    $queryError = ''
+    $nvidiaSmi = Get-Command -Name 'nvidia-smi' -ErrorAction SilentlyContinue
+
+    if ($nvidiaSmi) {
+        try {
+            # 1. Check CUDA/compute apps via nvidia-smi CSV query
+            $computeOut = & $nvidiaSmi.Source --query-compute-apps=pid,process_name --format=csv,noheader 2>&1
+            $computeCode = $LASTEXITCODE
+            if ($computeCode -ne 0) {
+                throw "nvidia-smi compute query exited with code $computeCode."
+            }
+
+            foreach ($line in @($computeOut)) {
+                $text = ([string]$line).Trim()
+                if ([string]::IsNullOrWhiteSpace($text)) { continue }
+                if ($text -match '^(\d+)\s*,\s*(.+)$') {
+                    $procPath = $Matches[2].Trim()
+                    $procName = Split-Path -Path $procPath -Leaf
+                    if ([string]::IsNullOrWhiteSpace($procName)) { $procName = $procPath }
+                    if (-not ($allDetected -contains $procName)) {
+                        $allDetected += $procName
+                    }
+                }
+            }
+
+            # 2. Also check nvidia-smi Processes table to catch DirectX/Vulkan/OpenGL games (Type G / C+G)
+            $fullOut = & $nvidiaSmi.Source 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                $inProcessesSection = $false
+                foreach ($line in @($fullOut)) {
+                    $text = [string]$line
+                    if ($text -match '\|\s*Processes:\s*') {
+                        $inProcessesSection = $true
+                        continue
+                    }
+                    if (-not $inProcessesSection) { continue }
+                    if ($text -match 'No running processes found') { break }
+                    if ($text -match '^\|\s*\d+\s+\S+\s+\S+\s+\d+\s+[CG+]+\s+(.+?)\s+(?:\d+MiB|N/A)\s*\|$') {
+                        $rawProc = $Matches[1].Trim()
+                        $procName = Split-Path -Path $rawProc -Leaf
+                        if ([string]::IsNullOrWhiteSpace($procName)) { $procName = $rawProc }
+                        if (-not ($allDetected -contains $procName)) {
+                            $allDetected += $procName
+                        }
+                    }
+                }
+            }
+
+            # 3. Filter out ignored background processes (case-insensitive, handles truncated '...' prefixes)
+            foreach ($procName in $allDetected) {
+                $isIgnored = $false
+                if ($procName.StartsWith('...')) {
+                    $cleanProc = $procName.Substring(3).TrimStart()
+                    if (-not [string]::IsNullOrWhiteSpace($cleanProc)) {
+                        foreach ($ignoreName in $ignoreSet) {
+                            if ($ignoreName.EndsWith($cleanProc, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                $isIgnored = $true
+                                break
+                            }
+                        }
+                    }
+                }
+                else {
+                    $isIgnored = ($ignoreSet -contains $procName.ToLowerInvariant())
+                }
+
+                if ($isIgnored) {
+                    $ignoredProcesses += $procName
+                }
+                else {
+                    $blockingProcesses += $procName
+                }
+            }
+
+            $ignoredSuffix = if ($ignoredProcesses.Count -gt 0) {
+                " (ignored background: $($ignoredProcesses -join ', '))"
+            }
+            else {
+                ''
+            }
+
+            if ($blockingProcesses.Count -gt 0) {
+                return [PSCustomObject]@{
+                    InUse            = $true
+                    Processes        = $blockingProcesses
+                    IgnoredProcesses = $ignoredProcesses
+                    Source           = 'nvidia-smi'
+                    Reason           = "dGPU is currently in use by $($blockingProcesses -join ', ')$ignoredSuffix."
+                }
+            }
+
+            return [PSCustomObject]@{
+                InUse            = $false
+                Processes        = @()
+                IgnoredProcesses = $ignoredProcesses
+                Source           = 'nvidia-smi'
+                Reason           = if ($ignoredProcesses.Count -gt 0) {
+                    "dGPU is idle for Eco Mode$ignoredSuffix."
+                }
+                else {
+                    'dGPU is idle (no active processes reported by nvidia-smi).'
+                }
+            }
+        }
+        catch {
+            $queryError = $_.Exception.Message
+        }
+    }
+    else {
+        $queryError = 'nvidia-smi not found on PATH.'
+    }
+
+    # Fallback when nvidia-smi is missing or fails: check optional game process names, then fail safe
+    if ($FallbackProcessNames.Count -gt 0) {
+        $runningGames = @(Get-Process -Name $FallbackProcessNames -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty ProcessName -Unique)
+        if ($runningGames.Count -gt 0) {
+            return [PSCustomObject]@{
+                InUse            = $true
+                Processes        = $runningGames
+                IgnoredProcesses = @()
+                Source           = 'process_fallback'
+                Reason           = "dGPU fallback detected running process(es): $($runningGames -join ', ')."
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        InUse            = $true
+        Processes        = @()
+        IgnoredProcesses = @()
+        Source           = 'fail_safe'
+        Reason           = "Could not verify dGPU idle state ($queryError); skipping Eco Mode safely."
+    }
+}
+
 function Test-IsAdministrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
@@ -477,6 +633,42 @@ function Set-GpuProfile {
         }
         else {
             $warnings += 'Warning: gpu.require_igpu_healthy is false. Fail-safe iGPU check bypassed.'
+        }
+
+        # --- Step 1b: Idle Guard (skip Eco Mode if any process is actively using the dGPU) ---
+        $onlyToggleWhenIdle = $true
+        if ($gpuConfig.PSObject.Properties['onlyToggleWhenIdle'] -and $null -ne $gpuConfig.onlyToggleWhenIdle) {
+            $onlyToggleWhenIdle = [bool]$gpuConfig.onlyToggleWhenIdle
+        }
+
+        if ($onlyToggleWhenIdle) {
+            $ignoreList = @()
+            if ($gpuConfig.PSObject.Properties['idleIgnoreProcesses'] -and $null -ne $gpuConfig.idleIgnoreProcesses) {
+                $ignoreList = @($gpuConfig.idleIgnoreProcesses)
+            }
+            $idleCheck = Test-GpuInUse -IgnoreProcesses $ignoreList
+            if ($idleCheck.InUse) {
+                $skipMsg = if ($idleCheck.Processes.Count -gt 0) {
+                    $ignoredInfo = if ($idleCheck.IgnoredProcesses.Count -gt 0) {
+                        " (ignored background: $($idleCheck.IgnoredProcesses -join ', '))"
+                    }
+                    else {
+                        ''
+                    }
+                    "Skipping Eco Mode: dGPU is currently in use by $($idleCheck.Processes -join ', ')$ignoredInfo."
+                }
+                else {
+                    "Skipping Eco Mode: $($idleCheck.Reason)"
+                }
+                $actions += $skipMsg
+                return [PSCustomObject]@{
+                    Module  = 'gpu'
+                    Status  = 'Skipped'
+                    Message = $skipMsg
+                    Actions = $actions
+                }
+            }
+            $actions += $idleCheck.Reason
         }
 
         # --- Step 2: Shift Windows graphics preferences off dGPU to iGPU ---
