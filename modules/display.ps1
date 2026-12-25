@@ -254,36 +254,79 @@ function Set-ScreenBrightness {
 function Set-PowerPlanBrightness {
     <#
     .SYNOPSIS
-        Syncs powercfg VIDEONORMALLEVEL AC/DC indices on SCHEME_CURRENT and activates it.
+        Syncs the active mode's powercfg VIDEONORMALLEVEL index on SCHEME_CURRENT
+        (AC only for PluggedIn, DC only for Battery) without re-activating the scheme.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [int]$AcPercent,
+        [ValidateSet('PluggedIn', 'Battery')]
+        [string]$Mode,
 
         [Parameter(Mandatory = $true)]
-        [int]$DcPercent
+        [int]$Percent
     )
 
-    $acClamped = [Math]::Max(0, [Math]::Min(100, $AcPercent))
-    $dcClamped = [Math]::Max(0, [Math]::Min(100, $DcPercent))
+    $clamped = [Math]::Max(0, [Math]::Min(100, $Percent))
+    if ($Mode -eq 'PluggedIn') {
+        $subCmd = '/setacvalueindex'
+        $channel = 'AC'
+    }
+    else {
+        $subCmd = '/setdcvalueindex'
+        $channel = 'DC'
+    }
 
-    $acOut = & powercfg /setacvalueindex SCHEME_CURRENT $script:SubgroupVideoGuid $script:SettingVideoNormalGuid $acClamped 2>&1
-    $acCode = $LASTEXITCODE
-    $dcOut = & powercfg /setdcvalueindex SCHEME_CURRENT $script:SubgroupVideoGuid $script:SettingVideoNormalGuid $dcClamped 2>&1
-    $dcCode = $LASTEXITCODE
-    $applyOut = & powercfg /setactive SCHEME_CURRENT 2>&1
-    $applyCode = $LASTEXITCODE
-
-    if ($acCode -ne 0 -or $dcCode -ne 0 -or $applyCode -ne 0) {
-        $errText = (@($acOut, $dcOut, $applyOut) | ForEach-Object { [string]$_ }) -join ' '
-        throw "powercfg failed while syncing VIDEONORMALLEVEL: $($errText.Trim())"
+    $out = & powercfg $subCmd SCHEME_CURRENT $script:SubgroupVideoGuid $script:SettingVideoNormalGuid $clamped 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $errText = (@($out) | ForEach-Object { [string]$_ }) -join ' '
+        throw "powercfg $subCmd failed while syncing VIDEONORMALLEVEL: $($errText.Trim())"
     }
 
     return [PSCustomObject]@{
-        AcPercent = $acClamped
-        DcPercent = $dcClamped
+        Channel = $channel
+        Percent = $clamped
     }
+}
+
+function Get-LivePowerLineStatus {
+    <#
+    .SYNOPSIS
+        Re-reads live AC/battery state to detect stale mode switches during
+        rapid unplug/re-plug transitions. Returns 'Online', 'Offline', or 'Unknown'.
+    #>
+    [CmdletBinding()]
+    param()
+
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $lineStatus = [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus
+        if ($lineStatus -eq [System.Windows.Forms.PowerLineStatus]::Online) {
+            return 'Online'
+        }
+        if ($lineStatus -eq [System.Windows.Forms.PowerLineStatus]::Offline) {
+            return 'Offline'
+        }
+    }
+    catch {
+        # Fall through to Win32_Battery check
+    }
+
+    try {
+        $winBattery = Get-CimInstance -ClassName 'Win32_Battery' -ErrorAction Stop | Select-Object -First 1
+        if ($winBattery -and $winBattery.PSObject.Properties['BatteryStatus'] -and $null -ne $winBattery.BatteryStatus) {
+            $code = [int]$winBattery.BatteryStatus
+            if ($code -eq 2 -or $code -ge 6) {
+                return 'Online'
+            }
+            return 'Offline'
+        }
+    }
+    catch {
+        # Return Unknown if neither source is available
+    }
+
+    return 'Unknown'
 }
 
 function Set-DisplayProfile {
@@ -357,58 +400,68 @@ function Set-DisplayProfile {
 
     # --- Step 2: Brightness ---
     try {
-        $currentBrightness = $null
-        try {
-            $currentBrightness = Get-CurrentScreenBrightness
+        $livePowerStatus = Get-LivePowerLineStatus
+        $staleWarning = $null
+        if ($Mode -eq 'Battery' -and $livePowerStatus -eq 'Online') {
+            $staleWarning = 'Skipped Battery brightness: AC power is already Online.'
         }
-        catch {
-            $warnings += "Could not read current brightness via WMI: $($_.Exception.Message)"
+        elseif ($Mode -eq 'PluggedIn' -and $livePowerStatus -eq 'Offline') {
+            $staleWarning = 'Skipped PluggedIn brightness: power is already Offline (Battery).'
         }
 
-        if ($Mode -eq 'PluggedIn') {
-            $targetBrightness = [int]$displayConfig.plugged_in_brightness
-            if ($displayConfig.restore_previous_brightness -and $null -ne $State -and $State.ContainsKey('previous_brightness')) {
-                $savedBrightness = [int]$State['previous_brightness']
-                if ($savedBrightness -gt [int]$displayConfig.battery_brightness) {
-                    $targetBrightness = $savedBrightness
-                }
-            }
-            $acBrightness = [Math]::Max(0, [Math]::Min(100, $targetBrightness))
-            $dcBrightness = [Math]::Max(0, [Math]::Min(100, [int]$displayConfig.battery_brightness))
+        if ($staleWarning) {
+            $warnings += $staleWarning
+            $actions += $staleWarning
         }
         else {
-            $targetBrightness = [int]$displayConfig.battery_brightness
-            if (-not $DryRun -and $null -ne $State -and $null -ne $currentBrightness) {
-                if ($currentBrightness -gt $targetBrightness) {
-                    $State['previous_brightness'] = $currentBrightness
-                }
-            }
-            $acBrightness = [Math]::Max(0, [Math]::Min(100, [int]$displayConfig.plugged_in_brightness))
-            $dcBrightness = [Math]::Max(0, [Math]::Min(100, $targetBrightness))
-        }
-
-        $targetBrightness = [Math]::Max(0, [Math]::Min(100, $targetBrightness))
-
-        if ($DryRun) {
-            $currentLabel = if ($null -ne $currentBrightness) { "${currentBrightness}%" } else { 'unknown' }
-            $actions += "[DRY-RUN] Would set VIDEONORMALLEVEL on SCHEME_CURRENT: AC=${acBrightness}%, DC=${dcBrightness}% and run powercfg /setactive SCHEME_CURRENT."
-            $actions += '[DRY-RUN] Would wait 500ms before applying WmiSetBrightness.'
-            $actions += "[DRY-RUN] Would set screen brightness from $currentLabel to ${targetBrightness}%."
-        }
-        else {
-            # 1. Sync powercfg VIDEONORMALLEVEL AC/DC indices and activate SCHEME_CURRENT first
+            $currentBrightness = $null
             try {
-                $synced = Set-PowerPlanBrightness -AcPercent $acBrightness -DcPercent $dcBrightness
-                $actions += "Synced powercfg VIDEONORMALLEVEL (AC=$($synced.AcPercent)%, DC=$($synced.DcPercent)%) and activated SCHEME_CURRENT."
+                $currentBrightness = Get-CurrentScreenBrightness
             }
             catch {
-                $warnings += "powercfg brightness sync warning: $($_.Exception.Message)"
+                $warnings += "Could not read current brightness via WMI: $($_.Exception.Message)"
             }
 
-            # 2. Brief settle delay after powercfg /setactive before calling WmiSetBrightness last
-            Start-Sleep -Milliseconds 500
-            $applied = Set-ScreenBrightness -Percent $targetBrightness
-            $actions += "Set screen brightness to ${applied}%."
+            if ($Mode -eq 'PluggedIn') {
+                $targetBrightness = [int]$displayConfig.plugged_in_brightness
+                if ($displayConfig.restore_previous_brightness -and $null -ne $State -and $State.ContainsKey('previous_brightness')) {
+                    $savedBrightness = [int]$State['previous_brightness']
+                    if ($savedBrightness -gt [int]$displayConfig.battery_brightness) {
+                        $targetBrightness = $savedBrightness
+                    }
+                }
+            }
+            else {
+                $targetBrightness = [int]$displayConfig.battery_brightness
+                if (-not $DryRun -and $null -ne $State -and $null -ne $currentBrightness) {
+                    if ($currentBrightness -gt $targetBrightness) {
+                        $State['previous_brightness'] = $currentBrightness
+                    }
+                }
+            }
+
+            $targetBrightness = [Math]::Max(0, [Math]::Min(100, $targetBrightness))
+            $indexLabel = if ($Mode -eq 'PluggedIn') { 'AC' } else { 'DC' }
+
+            if ($DryRun) {
+                $currentLabel = if ($null -ne $currentBrightness) { "${currentBrightness}%" } else { 'unknown' }
+                $actions += "[DRY-RUN] Would set VIDEONORMALLEVEL $indexLabel index on SCHEME_CURRENT to ${targetBrightness}%."
+                $actions += "[DRY-RUN] Would set screen brightness from $currentLabel to ${targetBrightness}%."
+            }
+            else {
+                # 1. Sync only the matching powercfg VIDEONORMALLEVEL index (AC for PluggedIn, DC for Battery)
+                try {
+                    $synced = Set-PowerPlanBrightness -Mode $Mode -Percent $targetBrightness
+                    $actions += "Synced powercfg VIDEONORMALLEVEL $($synced.Channel)=$($synced.Percent)%."
+                }
+                catch {
+                    $warnings += "powercfg brightness sync warning: $($_.Exception.Message)"
+                }
+
+                # 2. Apply WmiSetBrightness immediately (no setactive, no sleep)
+                $applied = Set-ScreenBrightness -Percent $targetBrightness
+                $actions += "Set screen brightness to ${applied}%."
+            }
         }
     }
     catch {
